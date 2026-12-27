@@ -83,6 +83,8 @@ struct Board {
     last: u64,
     error: String,
     active: String,
+    #[serde(default)]
+    running: Option<Item>,
     next: u64,
 }
 impl Board {
@@ -116,7 +118,35 @@ impl Board {
         self.last = time;
         self.error.clear();
     }
+    fn start(&mut self, item: Item) {
+        self.active = item.repo.name.clone();
+        self.running = Some(item);
+        self.error.clear();
+    }
+
+    fn recover(&mut self, time: u64) {
+        // Older boards only recorded the active repository name.
+        let interrupted = self.running.take().or_else(|| {
+            self.items
+                .values()
+                .find(|item| item.repo.name == self.active)
+                .cloned()
+        });
+        if let Some(item) = interrupted.filter(|item| item.manual == "windows") {
+            self.finish(
+                item,
+                Err("Interrupted. Check the guest before running again.".into()),
+                time,
+            );
+        }
+        self.active.clear();
+        self.next = 0;
+    }
+
     fn ready(&self, t: u64) -> Option<Item> {
+        if self.running.is_some() {
+            return None;
+        }
         self.items
             .values()
             .filter(|i| i.queued != 0 && i.retry <= t)
@@ -125,27 +155,38 @@ impl Board {
     }
     fn finish(&mut self, item: Item, result: Result<Run>, t: u64) {
         self.active.clear();
-        let row = self.items.get_mut(&item.repo.id).unwrap();
+        self.running = None;
         let platform = if item.manual == "windows" {
             "Windows"
         } else {
             "Linux"
         };
+        // Discovery may have removed the project or queued a newer revision.
+        if let Some(row) = self.items.get_mut(&item.repo.id).filter(|row| {
+            row.repo.sha == item.repo.sha
+                && row.manual == item.manual
+                && row.repo.private == item.repo.private
+        }) {
+            if let Err(e) = &result {
+                if item.attempt < 3 && platform == "Linux" {
+                    row.attempt += 1;
+                    row.retry = t + 30 * 2u64.pow(item.attempt);
+                    if self.error.is_empty() {
+                        self.error = format!("{} · {e} Retrying shortly.", item.repo.name);
+                    }
+                    return;
+                }
+            }
+            row.done = item.repo.sha.clone();
+            row.queued = 0;
+            row.retry = 0;
+            row.attempt = 0;
+            row.manual.clear();
+        }
         let (stage, passed, log) = match result {
             Ok(r) => (r.stage, r.passed, r.log),
-            Err(e) if item.attempt < 3 && platform == "Linux" => {
-                row.attempt += 1;
-                row.retry = t + 30 * 2u64.pow(item.attempt);
-                self.error = format!("{} · {e} Retrying shortly.", item.repo.name);
-                return;
-            }
             Err(e) => (Stage::Setup, false, e),
         };
-        row.done = item.repo.sha.clone();
-        row.queued = 0;
-        row.retry = 0;
-        row.attempt = 0;
-        row.manual.clear();
         self.history.insert(
             0,
             Record {
@@ -219,26 +260,8 @@ fn enable(scope: String, level: usize, scripts: bool) -> Result<()> {
         ctl(&["stop", UNIT])?
     }
     let mut board = read_board(&config)?;
-    if board
-        .items
-        .values()
-        .any(|i| i.manual == "windows" && board.active == i.repo.name)
-    {
-        if let Some(item) = board
-            .items
-            .values()
-            .find(|i| i.repo.name == board.active)
-            .cloned()
-        {
-            board.finish(
-                item,
-                Err("Windows job interrupted. Review the guest before running again.".into()),
-                now(),
-            );
-        }
-    }
+    board.recover(now());
     board.apply_scan(scan, now());
-    board.active.clear();
     save("board.json", &board)?;
     save("config.json", &config)?;
     fs::write(file,format!("# Managed by Priism Actions\n[Unit]\nDescription=Priism Actions background checks\n[Service]\nExecStart=\"{path}\" --worker\nRestart=on-failure\nRestartSec=15\nUMask=0077\n[Install]\nWantedBy=default.target\n")).map_err(err)?;
@@ -284,101 +307,28 @@ fn request(id: &str, platform: &str) -> Result<()> {
         &(id, platform, sha),
     )
 }
-fn worker() -> Result<()> {
-    let c: Config = load("config.json")?;
-    let mut b = read_board(&c)?;
-    if let Some(item) = b
-        .items
-        .values()
-        .find(|i| i.manual == "windows" && i.repo.name == b.active)
-        .cloned()
-    {
-        b.finish(
-            item,
-            Err("Interrupted. Check the guest before running again.".into()),
-            now(),
-        );
-    }
-    b.active.clear();
-    b.next = 0;
-    save("board.json", &b)?;
-    let mut failures = 0u32;
-    loop {
-        let mut requests = vec![];
-        for f in fs::read_dir(root()).map_err(err)?.flatten() {
-            let file = f.file_name().to_string_lossy().into_owned();
-            if !file.starts_with("request-") {
-                continue;
-            }
-            let (id, p, sha): (String, String, String) = load(&file)?;
-            if p == "refresh" {
-                b.next = 0
-            } else if let Some(i) = b.items.get_mut(&id).filter(|i| i.repo.sha == sha) {
-                if !i.manual.is_empty() && i.manual != p {
-                    continue;
-                }
-                i.manual = p;
-                i.retry = 0;
-                i.queued = now();
-                i.attempt = 0;
-            }
-            requests.push(f.path());
-        }
-        if !requests.is_empty() {
-            save("board.json", &b)?;
-            for path in requests {
-                fs::remove_file(path).map_err(err)?
-            }
-        }
-        if now() >= b.next {
-            match discover(&c.scope) {
-                Ok(scan) if scan.identity == c.identity => {
-                    b.apply_scan(scan, now());
-                    failures = 0;
-                    b.next = now() + 60
-                }
-                e => {
-                    failures = (failures + 1).min(5);
-                    b.error = e
-                        .err()
-                        .unwrap_or_else(|| "Account changed. Reconnect to continue.".into());
-                    b.next = now() + 15 * 2u64.pow(failures)
-                }
-            }
-            save("board.json", &b)?;
-        }
-        if failures == 0 {
-            if let Some(item) = b.ready(now()) {
-                b.active = item.repo.name.clone();
-                b.error.clear();
-                save("board.json", &b)?;
-                let script = item.manual == "linux" || (c.scripts && item.repo.private);
-                let result = run_at(
-                    &item.repo.name,
-                    &item.repo.sha,
-                    c.level,
-                    script,
-                    if item.manual == "windows" {
-                        Some(windows())
-                    } else {
-                        None
-                    },
-                );
-                b.finish(item, result, now());
-                save("board.json", &b)?;
-                continue;
-            }
-        }
-        std::thread::sleep(Duration::from_secs(2))
-    }
-}
+#[path = "worker.rs"]
+mod worker;
+
 #[tauri::command]
 pub async fn status() -> Result<Value> {
     let c: Config = load("config.json")?;
     let b = read_board(&c)?;
-    Ok(
-        serde_json::json!({"config":c,"board":b,"online":ctl(&["is-active","--quiet",UNIT]).is_ok(),"windows":windows().is_file()}),
-    )
+    let queued =
+        b.items
+            .values()
+            .filter(|item| {
+                item.queued != 0
+                    && !b.running.as_ref().is_some_and(|job| {
+                        job.repo.id == item.repo.id && job.repo.sha == item.repo.sha
+                    })
+            })
+            .count();
+    Ok(serde_json::json!({
+        "config": c, "board": b, "queued": queued,
+        "online": ctl(&["is-active", "--quiet", UNIT]).is_ok(),
+        "windows": windows().is_file()
+    }))
 }
 #[tauri::command]
 pub async fn control(action: String, scope: String, level: usize, scripts: bool) -> Result<()> {
@@ -392,7 +342,7 @@ pub async fn control(action: String, scope: String, level: usize, scripts: bool)
 }
 pub fn cli(args: &[String]) -> Option<Result<()>> {
     match args.first()?.as_str() {
-        "--worker" => Some(worker()),
+        "--worker" => Some(worker::run()),
         "--enable" => Some(enable(args.get(1).cloned().unwrap_or_default(), 0, true)),
         "--pause" => Some(ctl(&["disable", "--now", UNIT])),
         "--queue" => Some((|| {
@@ -452,6 +402,46 @@ mod tests {
         let restored: Record = serde_json::from_value(legacy).unwrap();
         assert_eq!(restored.stage, Stage::Unknown);
     }
+    #[test]
+    fn newer_work_survives_an_older_result() {
+        let mut board = Board::default();
+        board.reconcile(vec![repo("a", "1")], 1);
+        board.reconcile(vec![repo("a", "2")], 2);
+        let job = board.ready(2).unwrap();
+        board.start(job.clone());
+        board.reconcile(vec![repo("a", "3")], 3);
+        assert!(board.ready(3).is_none());
+        board.finish(job, Err("download failed".into()), 4);
+        let next = board.ready(4).unwrap();
+        assert_eq!(next.repo.sha, "3");
+        assert_eq!(next.attempt, 0);
+        assert_eq!(board.history[0].sha, "2");
+        board.start(next.clone());
+        board.reconcile(vec![], 5);
+        board.finish(next, Err("removed".into()), 6);
+        assert!(board.items.is_empty());
+        assert_eq!(board.history[0].sha, "3");
+    }
+
+    #[test]
+    fn recovering_guest_job_does_not_erase_new_revision() {
+        let mut board = Board::default();
+        board.reconcile(vec![repo("a", "1")], 1);
+        board.reconcile(vec![repo("a", "2")], 2);
+        board.items.get_mut("a").unwrap().manual = "windows".into();
+        board.start(board.ready(2).unwrap());
+        board.reconcile(vec![repo("a", "3")], 3);
+        let mut restored: Board =
+            serde_json::from_slice(&serde_json::to_vec(&board).unwrap()).unwrap();
+        restored.recover(4);
+        assert_eq!(restored.history[0].sha, "2");
+        assert_eq!(restored.history[0].platform, "Windows");
+        assert_eq!(restored.ready(4).unwrap().repo.sha, "3");
+        assert!(restored.ready(4).unwrap().manual.is_empty());
+        restored.recover(5);
+        assert_eq!(restored.history.len(), 1);
+    }
+
     #[test]
     fn restart_retries_then_recovers() {
         let mut b = Board::default();

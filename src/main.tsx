@@ -32,6 +32,7 @@ type Run = {
 type Status = {
   config: { scope: string; level: number; scripts: boolean };
   online: boolean;
+  queued: number;
   windows: boolean;
   board: {
     items: Record<string, Item>;
@@ -158,7 +159,8 @@ function App() {
   const excluded = Object.entries(b?.excluded ?? {}).filter(([name]) =>
     name.toLowerCase().includes(filter.toLowerCase()),
   );
-  const jobs = all.filter((i) => i.queued).length;
+  const stale = online && !!b?.last && Date.now() / 1000 - b.last > 120;
+  const health = !online ? "OFFLINE" : b?.error ? "RETRYING" : stale ? "SCAN OVERDUE" : "ONLINE";
   const active = online && b?.active;
   const isUser = who && who !== "-";
   return (
@@ -172,8 +174,8 @@ function App() {
       </header>
       <section className="intro">
         <div className="eyebrow mono">
-          <i className={online ? "live" : ""} />
-          {online ? (b?.error ? "RETRYING" : "ONLINE") : "OFFLINE"} ·{" "}
+          <i className={health === "ONLINE" ? "live" : ""} />
+          {health} ·{" "}
           {online ? "BACKGROUND SERVICE" : "LINUX"}
         </div>
         <h1 className="display">
@@ -189,7 +191,9 @@ function App() {
                 : "Run checks in the background"}
         </h1>
         <p className="lede">
-          {online
+          {stale
+            ? "The last successful scan was over two minutes ago. Check your connection and scan again."
+            : online
             ? "You can close this window. New commits on default branches are checked automatically."
             : "Choose a GitHub account or organization. The first scan records current commits."}
         </p>
@@ -221,7 +225,7 @@ function App() {
               <small>Linux limit</small>
             </div>
             <div>
-              <b>{Math.max(0, jobs - (active ? 1 : 0))}</b>
+              <b>{state.queued}</b>
               <small>Queued</small>
             </div>
             <div>
