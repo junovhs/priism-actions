@@ -2,7 +2,8 @@ use super::*;
 use std::thread::{self, JoinHandle};
 
 fn execute_item(item: Item, config: Config) -> Result<Run> {
-    let script = item.manual == "linux" || config.trust.allows(&item.repo);
+    let script =
+        item.manual == "linux" || (item.manual.is_empty() && config.trust.allows(&item.repo));
     let guest = (item.manual == "windows").then(windows);
     run_at(&item.repo.name, &item.repo.sha, config.level, script, guest)
 }
@@ -26,6 +27,10 @@ pub(super) fn run() -> Result<()> {
     let mut failures = 0u32;
     let mut job: Option<JoinHandle<Result<Run>>> = None;
     loop {
+        #[cfg(not(target_os = "linux"))]
+        if service::stop_requested() && job.is_none() {
+            return Ok(());
+        }
         if job.as_ref().is_some_and(JoinHandle::is_finished) {
             let result = job
                 .take()
@@ -85,6 +90,11 @@ pub(super) fn run() -> Result<()> {
         }
         if b.expire_approvals(now()) {
             save("board.json", &b)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if service::stop_requested() {
+            thread::sleep(Duration::from_millis(200));
+            continue;
         }
         if failures == 0 {
             if let Some(item) = b.ready(now()) {

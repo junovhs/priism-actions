@@ -1,7 +1,8 @@
-use super::{err, valid, Repo, Result};
+use super::{valid, Repo, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::process::Command;
 
 #[derive(Default)]
@@ -51,29 +52,16 @@ impl Project {
 
 pub(super) fn discover(scope: &str) -> Result<Scan> {
     scan_pages(scope, |owner, cursor| {
-        let mut cmd = Command::new("timeout");
-        cmd.args([
-            "45",
-            "gh",
-            "api",
-            "--hostname",
-            "github.com",
-            "graphql",
-            "-f",
-            &format!("query={}", include_str!("discover.graphql")),
-            "-f",
-            &format!("owner={owner}"),
-        ]);
+        let query = format!("query={}", include_str!("discover.graphql"));
+        let owner_arg = format!("owner={owner}");
+        let mut args = vec!["graphql", "-f", &query, "-f", &owner_arg];
+        let cursor_arg;
         if let Some(cursor) = cursor {
-            cmd.args(["-f", &format!("cursor={cursor}")]);
+            cursor_arg = format!("cursor={cursor}");
+            args.extend(["-f", &cursor_arg]);
         }
-        let out = cmd.output().map_err(err)?;
-        if !out.status.success() {
-            return Err(
-                "Cannot list repositories. Check GitHub access, owner and connection.".into(),
-            );
-        }
-        serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+        let data = crate::github::api(&args, 45)?;
+        serde_json::from_slice(&data).map_err(|e| e.to_string())
     })
 }
 

@@ -1,0 +1,73 @@
+//! One bounded GitHub CLI transport shared by discovery and archive downloads.
+use super::{err, Result};
+use std::{
+    io::{self, Read, Write},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn command() -> Command {
+    #[cfg(target_os = "macos")]
+    for path in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
+        if std::path::Path::new(path).is_file() {
+            return Command::new(path);
+        }
+    }
+    Command::new("gh")
+}
+
+pub fn api(args: &[&str], timeout: u64) -> Result<Vec<u8>> {
+    download(args, timeout, 8 << 20, Vec::new())
+}
+
+pub fn download<W: Write + Send + 'static>(
+    args: &[&str],
+    seconds: u64,
+    limit: u64,
+    mut destination: W,
+) -> Result<W> {
+    let mut cmd = command();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for background calls.
+    }
+    let mut child = cmd
+        .args(["api", "--hostname", "github.com"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Cannot start GitHub CLI. Check that gh is installed. {e}"))?;
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut bounded = (&mut stdout).take(limit);
+        io::copy(&mut bounded, &mut destination).map_err(err)?;
+        if stdout.read(&mut [0]).map_err(err)? != 0 {
+            return Err("GitHub response exceeded the size limit.".into());
+        }
+        Ok(destination)
+    });
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result
+                    .err()
+                    .map(err)
+                    .unwrap_or_else(|| "GitHub request timed out.".into()));
+            }
+        }
+    };
+    let output = reader.join().map_err(|_| "Cannot read GitHub response.")?;
+    if !status.success() {
+        return Err("GitHub unavailable. Check sign-in, access and connection.".into());
+    }
+    output
+}

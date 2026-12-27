@@ -1,7 +1,12 @@
+mod github;
 mod runner;
+#[cfg(any(test, not(target_os = "linux")))]
+mod source;
+use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::{
     io::{Read, Write},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 type Result<T> = std::result::Result<T, String>;
 
@@ -9,25 +14,8 @@ fn err(e: std::io::Error) -> String {
     e.to_string()
 }
 fn api(path: &str, filter: &str) -> Result<String> {
-    let out = Command::new("timeout")
-        .args([
-            "30",
-            "gh",
-            "api",
-            "--hostname",
-            "github.com",
-            path,
-            "--jq",
-            filter,
-        ])
-        .output()
-        .map_err(err)?;
-    if !out.status.success() {
-        return Err(
-            "GitHub unavailable. Check your connection, sign-in and repository access.".into(),
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+    let data = github::api(&[path, "--jq", filter], 30)?;
+    Ok(String::from_utf8_lossy(&data).trim().into())
 }
 #[tauri::command]
 async fn account() -> Result<String> {
@@ -35,10 +23,26 @@ async fn account() -> Result<String> {
 }
 #[tauri::command]
 fn login() -> Result<()> {
-    Command::new("x-terminal-emulator")
+    #[cfg(target_os = "linux")]
+    let mut terminal = {
+        let mut cmd = Command::new("x-terminal-emulator");
+        cmd.args(["-e", "gh"]);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut terminal = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("gh");
+        cmd.creation_flags(0x00000010); // CREATE_NEW_CONSOLE
+        cmd
+    };
+    #[cfg(target_os="macos")]
+    Command::new("osascript")
+        .args(["-e", r#"tell application "Terminal" to do script "gh auth login --hostname github.com --web --git-protocol https --skip-ssh-key""#])
+        .spawn().map_err(err)?;
+    #[cfg(not(target_os = "macos"))]
+    terminal
         .args([
-            "-e",
-            "gh",
             "auth",
             "login",
             "--hostname",
@@ -96,7 +100,7 @@ fn execute(repo: String, level: usize) -> Result<Run> {
     if sha.len() != 40 || !sha.bytes().all(|x| x.is_ascii_hexdigit()) {
         return Err("Missing commit".into());
     }
-    run_at(&repo, &sha, level, true, None)
+    run_at(&repo, &sha, level, cfg!(target_os = "linux"), None)
 }
 fn run_at(
     repo: &str,
@@ -111,25 +115,23 @@ fn run_at(
     let tmp = tempfile::tempdir().map_err(err)?;
     let archive = tmp.path().join("source.tar.gz");
     let file = std::fs::File::create(&archive).map_err(err)?;
-    let status = Command::new("timeout")
-        .args([
-            "90",
-            "prlimit",
-            "--fsize=134217728",
-            "--",
-            "gh",
-            "api",
-            "--hostname",
-            "github.com",
-            &format!("repos/{repo}/tarball/{sha}"),
-        ])
-        .stdout(file)
-        .stderr(Stdio::null())
-        .status()
-        .map_err(err)?;
-    if !status.success() {
-        return Err("Could not download source. Limit is 128 MiB or 90 seconds.".into());
-    }
+    github::download(
+        &[&format!("repos/{repo}/tarball/{sha}")],
+        90,
+        128 << 20,
+        file,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let (stage, passed, log) = {
+        if script || windows.is_some() {
+            return Err("Project script isolation is unavailable on this host.".into());
+        }
+        match source::check(std::fs::File::open(&archive).map_err(err)?) {
+            Ok(log) => (Stage::Source, true, log),
+            Err(log) => (Stage::Source, false, log),
+        }
+    };
+    #[cfg(target_os = "linux")]
     let (stage, passed, log) = if let Some(adapter) = windows {
         let mut cmd = Command::new("timeout");
         cmd.args(["--kill-after=10", "900"])
@@ -147,6 +149,7 @@ fn run_at(
         log,
     })
 }
+#[cfg(target_os = "linux")]
 fn sandbox(archive: &std::path::Path, level: usize, script: bool) -> Result<(Stage, bool, String)> {
     let n = [1, 2, 4][level];
     let mut cmd = Command::new("systemd-run");
@@ -224,6 +227,7 @@ fn sandbox(archive: &std::path::Path, level: usize, script: bool) -> Result<(Sta
     };
     Ok((stage, passed, log))
 }
+#[cfg(target_os = "linux")]
 fn collect(mut cmd: Command) -> Result<(bool, String)> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -303,6 +307,7 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(target_os = "linux")]
     fn limits_and_failure() {
         let isolated =
             r#"test ! -e /home && test -z "$GH_TOKEN" && test ! -e /etc/passwd && echo isolated"#;
@@ -342,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn project_check() {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("input.tgz");

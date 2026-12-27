@@ -4,11 +4,22 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-const UNIT: &str = "priism-actions.service";
+#[cfg(target_os = "linux")]
+#[path = "linux_service.rs"]
+mod service;
+#[cfg(not(target_os = "linux"))]
+#[path = "session_service.rs"]
+mod service;
+const HOST: &str = if cfg!(windows) {
+    "Windows"
+} else if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
+};
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -16,10 +27,15 @@ fn now() -> u64 {
         .as_secs()
 }
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("HOME required"))
+    dirs::home_dir().expect("User directory required")
 }
 fn root() -> PathBuf {
-    home().join(".local/state/priism-actions")
+    #[cfg(target_os = "linux")]
+    return home().join(".local/state/priism-actions");
+    #[cfg(not(target_os = "linux"))]
+    return dirs::data_local_dir()
+        .expect("Application data directory required")
+        .join("dev.strangesystems.priism-actions");
 }
 fn windows() -> PathBuf {
     home().join(".config/priism-actions/windows")
@@ -134,7 +150,7 @@ impl Board {
                 platform: if item.manual == "windows" {
                     "Windows"
                 } else {
-                    "Linux"
+                    HOST
                 }
                 .into(),
                 stage,
@@ -179,7 +195,7 @@ impl Board {
         if self.session.is_empty()
             || self.session != request.session
             || !current_approval(request.approved_at, time)
-            || !matches!(request.platform.as_str(), "linux" | "windows")
+            || !matches!(request.platform.as_str(), "source" | "linux" | "windows")
         {
             return Err("Approval expired. Review the revision again.".into());
         }
@@ -325,7 +341,7 @@ impl Board {
         let platform = if item.manual == "windows" {
             "Windows"
         } else {
-            "Linux"
+            HOST
         };
         // Discovery may have removed the project or queued a newer revision.
         if let Some(row) = self.items.get_mut(&item.repo.id).filter(|row| {
@@ -334,7 +350,7 @@ impl Board {
                 && row.repo.private == item.repo.private
         }) {
             if let Err(e) = &result {
-                if item.attempt < 3 && platform == "Linux" {
+                if item.attempt < 3 && item.manual != "windows" {
                     row.attempt += 1;
                     row.retry = t + 30 * 2u64.pow(item.attempt);
                     if self.error.is_empty() {
@@ -385,20 +401,14 @@ pub async fn preview(scope: String) -> Result<Value> {
     .map_err(|e| e.to_string())?
 }
 
-fn ctl(args: &[&str]) -> Result<()> {
-    let result = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .output()
-        .map_err(err)?;
-    if !result.status.success() {
-        return Err(String::from_utf8_lossy(&result.stderr).trim().into());
-    }
-    Ok(())
-}
 fn init() -> Result<()> {
     fs::create_dir_all(root()).map_err(err)?;
-    fs::set_permissions(root(), fs::Permissions::from_mode(0o700)).map_err(err)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root(), fs::Permissions::from_mode(0o700)).map_err(err)?;
+    }
+    Ok(())
 }
 fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result<()> {
     if level > 2 {
@@ -414,6 +424,9 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
             .cloned()
             .unwrap_or_else(|| "Repository not found or inaccessible.".into()));
     }
+    if !cfg!(target_os = "linux") && (!matches!(trust, Trust::Safe) || level != 0) {
+        return Err("Only built-in source checks are available on this host.".into());
+    }
     trust.validate(&scope, &identity, &scan)?;
     let config = Config {
         scope,
@@ -421,32 +434,13 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
         level,
         trust,
     };
-    let exe = std::env::current_exe().map_err(err)?;
-    let path = exe.to_str().ok_or("Invalid install path")?;
-    if path.contains(['\n', '\r', '"', '%', '$', '\\']) {
-        return Err("Unsupported installation path".into());
-    }
-    let units = home().join(".config/systemd/user");
-    fs::create_dir_all(&units).map_err(err)?;
-    let file = units.join(UNIT);
-    if file.exists()
-        && !fs::read_to_string(&file)
-            .map_err(err)?
-            .contains("# Managed by Priism Actions")
-    {
-        return Err("A different service already uses this name.".into());
-    }
-    if file.exists() {
-        ctl(&["stop", UNIT])?
-    }
+    let registration = service::prepare()?;
     let mut board = read_board(&config)?;
     board.recover(now());
     board.apply_scan(scan, now());
     save("board.json", &board)?;
     save("config.json", &config)?;
-    fs::write(file,format!("# Managed by Priism Actions\n[Unit]\nDescription=Priism Actions background checks\n[Service]\nExecStart=\"{path}\" --worker\nRestart=on-failure\nRestartSec=15\nUMask=0077\n[Install]\nWantedBy=default.target\n")).map_err(err)?;
-    ctl(&["daemon-reload"])?;
-    ctl(&["enable", "--now", UNIT])
+    service::start(registration)
 }
 fn read_board(config: &Config) -> Result<Board> {
     let mut board: Board = load("board.json")?;
@@ -460,13 +454,19 @@ fn read_board(config: &Config) -> Result<Board> {
     Ok(board)
 }
 fn request(id: &str, platform: &str) -> Result<()> {
-    if !matches!(platform, "linux" | "windows" | "refresh" | "cancel") {
+    if !matches!(
+        platform,
+        "source" | "linux" | "windows" | "refresh" | "cancel"
+    ) {
         return Err("Invalid platform".into());
     }
-    if platform == "windows" && !windows().is_file() {
+    if platform == "linux" && !cfg!(target_os = "linux") {
+        return Err("Use a source check on this host.".into());
+    }
+    if platform == "windows" && (!cfg!(target_os = "linux") || !windows().is_file()) {
         return Err("Windows adapter missing".into());
     }
-    if ctl(&["is-active", "--quiet", UNIT]).is_err() {
+    if !service::active() {
         return Err("Go online first.".into());
     }
     if platform == "refresh" {
@@ -507,8 +507,8 @@ pub async fn status() -> Result<Value> {
         .count();
     Ok(serde_json::json!({
         "config": c, "board": b, "queued": queued,
-        "online": ctl(&["is-active", "--quiet", UNIT]).is_ok(),
-        "windows": windows().is_file()
+        "online": service::active(),
+        "host": HOST, "windows": cfg!(target_os="linux") && windows().is_file()
     }))
 }
 #[tauri::command]
@@ -521,7 +521,7 @@ pub async fn control(
 ) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
         "start" => enable(scope, level, trust, identity),
-        "stop" => ctl(&["disable", "--now", UNIT]),
+        "stop" => service::pause(),
         p => request(&scope, p),
     })
     .await
@@ -561,7 +561,7 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
     match args.first()?.as_str() {
         "--worker" => Some(worker::run()),
         "--enable" => Some(enable_cli(&args[1..])),
-        "--pause" => Some(ctl(&["disable", "--now", UNIT])),
+        "--pause" => Some(service::pause()),
         "--queue" | "--cancel" => Some((|| {
             let b: Board = load("board.json")?;
             let item = b
@@ -574,7 +574,13 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
                 if args[0] == "--cancel" {
                     "cancel"
                 } else {
-                    args.get(2).map(String::as_str).unwrap_or("linux")
+                    args.get(2)
+                        .map(String::as_str)
+                        .unwrap_or(if cfg!(target_os = "linux") {
+                            "linux"
+                        } else {
+                            "source"
+                        })
                 },
             )
         })()),

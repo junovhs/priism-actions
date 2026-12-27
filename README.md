@@ -1,10 +1,17 @@
 # Priism Actions
 
-Use one Linux computer to check the default branches of all the GitHub projects you administer. Pick a personal account or an organization once. The desktop app discovers projects, and a systemd user service watches for changes after the window closes.
+Use a desktop computer to check the default branches of all the GitHub projects you administer. Pick a personal account or an organization once. The desktop app discovers projects, and a background worker watches for changes after the window closes.
 
-**Version 0.2 is an early Linux prototype.** It runs local checks independently of GitHub Actions. It does not interpret workflow YAML, take jobs from GitHub's runner queue, report checks back to pull requests or deploy applications.
+**This is an early prototype.** It runs local checks independently of GitHub Actions. It does not interpret workflow YAML, take jobs from GitHub's runner queue, report checks back to pull requests or deploy applications.
 
-## Getting started
+## Desktop support
+
+- **Linux** uses a systemd user service and Bubblewrap for built-in checks and approved scripts. The optional Windows guest runs through SSH.
+- **Windows 11 and macOS on Apple Silicon** have an experimental source-only path. The Rust worker reads regular files in the downloaded archive and parses JSON without extracting files or running project scripts. It rejects archives that reach 512 MiB expanded and JSON files over 8 MiB. It runs through the current sign-in session. Go online again after signing in. Native installation and recovery still need verification on both platforms.
+
+Build on the target OS with GitHub CLI, the Tauri build prerequisites, Rust and Node.js installed. Run `npm ci` and `npm run tauri -- build`. Windows targets NSIS, macOS targets DMG and Linux targets a Debian package. Sign in to github.com using GitHub CLI. On Windows and macOS, enter an owner or repository and select **Go online** for built-in checks.
+
+## Getting started on Linux
 
 1. Install the amd64 Debian package, or build from source below. Open **Priism Actions**. The app uses the active github.com account in GitHub CLI. If needed, click **Sign in with GitHub**, finish the terminal and browser flow, then click **Refresh account**.
 2. Your username appears automatically. Enter an organization you belong to instead, or type `owner/repository` to watch just one project. Priism watches one scope at a time.
@@ -14,7 +21,7 @@ Use one Linux computer to check the default branches of all the GitHub projects 
 
 If GitHub CLI needs an unlocked desktop keyring, discovery may have to wait until you sign in. You can open the app to see connection errors. Keep the installed executable in place while the service is enabled. Pause before uninstalling.
 
-## What runs
+## What runs on Linux
 
 - About once a minute, including during jobs, one GitHub GraphQL query per 100 projects reads default-branch commit IDs. Search the repository list to see why a visible project was excluded (archived, fork, no default branch or missing admin access). GitHub permissions can hide repositories entirely. A complete empty scan clears the queue. An incomplete scan pauses dispatch until discovery succeeds.
 - A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. The worker keeps scanning during a job and saves newer revisions separately. The dashboard flags scans more than two minutes old. Recent checks records observed revisions that were superseded or cancelled before launch. Revisions between polls can still be missed.
@@ -56,7 +63,7 @@ GitHub discovery errors delay the next scan with increasing waits up to eight mi
 
 Linux jobs run inside Bubblewrap with private network and process namespaces, a cleared environment, temporary workspace, minimal devices and read-only access to /usr and the input archive. They share the host kernel. This is for trusted projects, not hostile code. The systemd job limits are five minutes, 128 tasks, no swap and the selected CPU and RAM budget. Downloads are limited to 128 MiB compressed and 90 seconds. Logs are capped at 32 KiB per stream. These limits apply to the Linux job, not the desktop app or the Windows guest.
 
-## Terminal commands
+## Linux terminal commands
 
 ```sh
 # Start with built-in checks only
@@ -77,7 +84,7 @@ priism-actions --pause
 
 For a separate one-off Linux check with permission to execute the project script, run `priism-actions --check=OWNER/REPOSITORY`. It shares the worker’s job lock and returns a busy error if another job is running.
 
-## Build and test
+## Build and test on Linux
 
 Use recent Rust, Node.js 22.12+ or 24, npm, the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/), GitHub CLI, Python 3, Bash, GNU tar, gzip, util-linux, systemd and Bubblewrap. The login button uses x-terminal-emulator. Tests need a working systemd user session and Bubblewrap user namespaces. The optional Windows adapter needs OpenSSH client tools.
 

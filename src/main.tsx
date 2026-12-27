@@ -35,6 +35,7 @@ type Run = {
 };
 type Status = {
   config: { scope: string; level: number; trust: Trust; identity: string };
+  host: "Linux" | "Windows" | "macOS";
   online: boolean;
   queued: number;
   windows: boolean;
@@ -167,7 +168,7 @@ function App() {
         identity: preview?.identity ?? "",
       });
       await refresh();
-      if (["linux", "windows"].includes(action))
+      if (["linux", "windows", "source"].includes(action))
         say("Requested. The worker will check GitHub before running.");
       if (action === "cancel") say("Cancellation requested.");
       if (action === "refresh")
@@ -184,6 +185,8 @@ function App() {
       return () => clearTimeout(id);
     }
   }, [notice]);
+  const host = state?.host ?? "Linux";
+  const linux = host === "Linux";
   const b = state?.board,
     online = !!state?.online;
   const all = Object.values(b?.items || {}).sort(
@@ -213,7 +216,7 @@ function App() {
         <div className="eyebrow mono">
           <i className={health === "ONLINE" ? "live" : ""} />
           {health} ·{" "}
-          {online ? "BACKGROUND SERVICE" : "LINUX"}
+          {online ? "BACKGROUND SERVICE" : host.toUpperCase()}
         </div>
         <h1 className="display">
           {busy === "start"
@@ -256,10 +259,8 @@ function App() {
               <small>Watching</small>
             </div>
             <div>
-              <b>
-                {[1, 2, 4][level]} CPU · {[1, 2, 4][level]} GiB
-              </b>
-              <small>Linux limit</small>
+              <b>{linux ? `${[1, 2, 4][level]} CPU · ${[1, 2, 4][level]} GiB` : host}</b>
+              <small>{linux ? "Linux limit" : "Source checks"}</small>
             </div>
             <div>
               <b>{state.queued}</b>
@@ -321,82 +322,90 @@ function App() {
               projects join automatically.
             </p>
           </section>
-          <section>
-            <div className="label">
-              <Cpu size={16} />
-              Linux job limits
-            </div>
-            <div className="segmented">
-              {[1, 2, 4].map((n, i) => (
-                <button
-                  key={i}
-                  disabled={!!busy}
-                  aria-pressed={i === level}
-                  className={level === i ? "pick" : ""}
-                  onClick={() => select(i)}
-                >
-                  {n} CPU · {n} GiB
-                </button>
-              ))}
-            </div>
-          </section>
-          <section>
-            <fieldset className="trust">
-              <legend>Automatic checks</legend>
-              {(["safe", "selected", "owner"] as const).map((mode) => (
-                <label key={mode} className="allow">
-                  <input
-                    type="radio"
-                    name="trust"
-                    checked={trust.mode === mode}
-                    disabled={!!busy || !scope.trim() || (mode === "owner" && scope.includes("/"))}
-                    onChange={() => void chooseTrust(mode)}
-                  />
-                  {mode === "safe" ? "Built-in checks only" :
-                    mode === "selected" ? "Trusted repositories" : "Trusted owner"}
-                </label>
-              ))}
-            </fieldset>
-            <p className="help">
-              {busy === "preview" ? "Finding repositories…" :
-                trust.mode === "safe" ? "Check source files automatically. Run project scripts only when you approve a revision." :
-                trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run priism-actions.sh, including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
-                "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
-            </p>
-            {trust.mode === "selected" && preview && (
-              <>
-                <div className="search">
-                  <Search size={17} />
-                  <input
-                    aria-label="Filter trusted repositories"
-                    placeholder="Find a repository"
-                    value={repoSearch}
-                    onChange={(e) => setRepoSearch(e.target.value)}
-                  />
-                  <small>{Object.keys(trust.repositories).length} selected</small>
+          {linux ? (
+            <>
+              <section>
+                <div className="label">
+                  <Cpu size={16} />
+                  Linux job limits
                 </div>
-                <div className="repos">
-                  {preview.projects.filter((r) => r.name.toLowerCase().includes(repoSearch.toLowerCase())).map((r) => (
-                    <label key={r.id} className="allow">
+                <div className="segmented">
+                  {[1, 2, 4].map((n, i) => (
+                    <button
+                      key={i}
+                      disabled={!!busy}
+                      aria-pressed={i === level}
+                      className={level === i ? "pick" : ""}
+                      onClick={() => select(i)}
+                    >
+                      {n} CPU · {n} GiB
+                    </button>
+                  ))}
+                </div>
+              </section>
+              <section>
+                <fieldset className="trust">
+                  <legend>Automatic checks</legend>
+                  {(["safe", "selected", "owner"] as const).map((mode) => (
+                    <label key={mode} className="allow">
                       <input
-                        type="checkbox"
-                        disabled={!!busy}
-                        checked={Object.hasOwnProperty.call(trust.repositories, r.id)}
-                        onChange={(e) => {
-                          const repositories = { ...trust.repositories };
-                          if (e.target.checked) repositories[r.id] = r.private;
-                          else delete repositories[r.id];
-                          setTrust({ mode: "selected", repositories });
-                        }}
+                        type="radio"
+                        name="trust"
+                        checked={trust.mode === mode}
+                        disabled={!!busy || !scope.trim() || (mode === "owner" && scope.includes("/"))}
+                        onChange={() => void chooseTrust(mode)}
                       />
-                      {r.name} · {r.private ? "Private" : "Public"}
+                      {mode === "safe" ? "Built-in checks only" :
+                        mode === "selected" ? "Trusted repositories" : "Trusted owner"}
                     </label>
                   ))}
-                  {!preview.projects.length && <p>No eligible repositories.</p>}
-                </div>
-              </>
-            )}
-          </section>
+                </fieldset>
+                <p className="help">
+                  {busy === "preview" ? "Finding repositories…" :
+                    trust.mode === "safe" ? "Check source files automatically. Run project scripts only when you approve a revision." :
+                    trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run priism-actions.sh, including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
+                    "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
+                </p>
+                {trust.mode === "selected" && preview && (
+                  <>
+                    <div className="search">
+                      <Search size={17} />
+                      <input
+                        aria-label="Filter trusted repositories"
+                        placeholder="Find a repository"
+                        value={repoSearch}
+                        onChange={(e) => setRepoSearch(e.target.value)}
+                      />
+                      <small>{Object.keys(trust.repositories).length} selected</small>
+                    </div>
+                    <div className="repos">
+                      {preview.projects.filter((r) => r.name.toLowerCase().includes(repoSearch.toLowerCase())).map((r) => (
+                        <label key={r.id} className="allow">
+                          <input
+                            type="checkbox"
+                            disabled={!!busy}
+                            checked={Object.hasOwnProperty.call(trust.repositories, r.id)}
+                            onChange={(e) => {
+                              const repositories = { ...trust.repositories };
+                              if (e.target.checked) repositories[r.id] = r.private;
+                              else delete repositories[r.id];
+                              setTrust({ mode: "selected", repositories });
+                            }}
+                          />
+                          {r.name} · {r.private ? "Private" : "Public"}
+                        </label>
+                      ))}
+                      {!preview.projects.length && <p>No eligible repositories.</p>}
+                    </div>
+                  </>
+                )}
+              </section>
+            </>
+          ) : (
+            <p className="help">
+              {host} preview checks source archives and JSON files. Project scripts and shell syntax checks are unavailable.
+            </p>
+          )}
           <button
             className="btn primary"
             disabled={!state || !!busy || !isUser || !scope.trim() ||
@@ -407,8 +416,8 @@ function App() {
             Go online
           </button>
           <p className="help">
-            Starts a user service now and at sign-in. Pause to turn off
-            automatic startup.
+            {linux ? "Starts a user service now and at sign-in. Pause to turn off automatic startup."
+              : "Runs in the background until you pause or sign out. Go online again after signing in."}
           </p>
         </>
       )}
@@ -474,9 +483,9 @@ function App() {
                   <button
                     className="btn secondary small"
                     disabled={!!busy || !!queued}
-                    onClick={() => confirm({ repo: r, platform: "linux" })}
+                    onClick={() => confirm({ repo: r, platform: linux ? "linux" : "source" })}
                   >
-                    Linux
+                    {linux ? "Linux" : "Check source"}
                   </button>
                   {state.windows && (
                     <button
@@ -511,7 +520,9 @@ function App() {
               <p className="lede">
                 {approval.platform === "windows"
                   ? "Starts the Windows VM and runs priism-actions.cmd with network access. Only run trusted code. The VM has its own limits."
-                  : "Runs priism-actions.sh if present. Only approve a commit you trust."}
+                  : approval.platform === "source"
+                    ? "Reads the archive and checks JSON files without running project scripts."
+                    : "Runs priism-actions.sh if present. Only approve a commit you trust."}
               </p>
               <p className="help">Unused approval expires in 15 minutes or when the worker restarts.</p>
               <div className="btn-row">
