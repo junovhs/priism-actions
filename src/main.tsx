@@ -1,113 +1,175 @@
-import { useEffect, useState, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Cpu,
-  GitBranch,
   Triangle,
   Play,
   Pause,
+  RefreshCw,
+  Search,
   Terminal,
-  CircleCheck,
-  CircleX,
+  ChevronDown,
+  Monitor,
+  Check,
+  AlertCircle,
 } from "lucide-react";
 import { trackSheen, stagger } from "./motion";
 import { Presence } from "./Presence";
 import "./styles.css";
 
-type Run = { sha: string; passed: boolean; log: string };
+type Repo = { name: string; id: string; sha: string; private: boolean };
+type Item = { repo: Repo; queued: number; retry: number };
+type Run = {
+  name: string;
+  sha: string;
+  passed: boolean;
+  log: string;
+  time: number;
+  platform: string;
+};
+type Status = {
+  config: { scope: string; level: number; scripts: boolean };
+  online: boolean;
+  windows: boolean;
+  board: {
+    items: Record<string, Item>;
+    history: Run[];
+    last: number;
+    error: string;
+    next: number;
+    active: string;
+  };
+};
+const clock = (t: number) =>
+  new Date(t * 1000).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 function App() {
-  const [user, setUser] = useState(""),
-    [error, fail] = useState(""),
-    [repo, edit] = useState(localStorage.repo || "");
-  const [level, select] = useState(Number(localStorage.level) || 0),
-    [online, toggle] = useState(false),
-    [busy, working] = useState(false);
-  const [last, show] = useState<Run>(),
-    [time, stamp] = useState(""),
-    [loading, load] = useState(true);
-  const lock = useRef(false),
-    prev = useRef("");
+  const [state, update] = useState<Status>(),
+    [who, user] = useState(""),
+    [scope, edit] = useState(""),
+    [level, select] = useState(0),
+    [scripts, allow] = useState(true);
+  const [error, fail] = useState(""),
+    [busy, work] = useState(""),
+    [filter, search] = useState(""),
+    [expanded, expand] = useState(false),
+    [approval, confirm] = useState<{ repo: Repo; platform: string }>(),
+    [notice, say] = useState("");
+  const loaded = useRef(false),
+    login = useRef("");
   async function account() {
-    load(true);
-    fail("");
     try {
       const name = await invoke<string>("account");
-      setUser(name);
-      if (!repo) edit(name + "/");
+      user(name);
+      login.current = name;
+      edit((old) => old || name);
+      fail("");
     } catch {
-      fail("Sign in with GitHub CLI, then refresh your account.");
-    } finally {
-      load(false);
+      user("-");
     }
   }
-  useEffect(() => {
-    void account();
-    stagger(document.querySelector("main"));
-    return trackSheen();
-  }, []);
-  async function run(force = false) {
-    if (lock.current) return;
-    lock.current = true;
-    working(true);
-    fail("");
-    localStorage.repo = repo;
-    localStorage.level = String(level);
+  async function refresh() {
     try {
-      const result = await invoke<Run | null>("check", {
-        repo,
-        level,
-        previous: force ? "" : prev.current,
-      });
-      if (result) {
-        show(result);
-        prev.current = result.sha;
+      const s = await invoke<Status>("status");
+      update(s);
+      if (!loaded.current || s.online) {
+        loaded.current = true;
+        edit(s.config.scope || login.current);
+        select(s.config.level);
+        allow(!s.config.scope || s.config.scripts);
       }
-      stamp(new Date().toLocaleTimeString());
     } catch (e) {
       fail(String(e));
-      toggle(false);
-    } finally {
-      working(false);
-      lock.current = false;
     }
   }
   useEffect(() => {
-    if (!online) return;
-    void run();
-    const id = setInterval(() => void run(), 30000);
-    return () => clearInterval(id);
-  }, [online]);
-  const ready =
-    !!user && /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repo) && !busy;
+    void refresh();
+    void account();
+    stagger(document.querySelector("main"));
+    const stop = trackSheen();
+    const id = setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, 2500);
+    return () => {
+      stop();
+      clearInterval(id);
+    };
+  }, []);
+  async function control(action: string, target = scope) {
+    work(action);
+    fail("");
+    say("");
+    confirm(undefined);
+    expand(false);
+    search("");
+    try {
+      await invoke("control", { action, scope: target.trim(), level, scripts });
+      await refresh();
+      if (["linux", "windows"].includes(action))
+        say("Queued. Results will appear in Recent checks.");
+      if (action === "refresh")
+        say("Refresh requested. The last scan time will update shortly.");
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      work("");
+    }
+  }
+  useEffect(() => {
+    if (notice) {
+      const id = setTimeout(() => say(""), 6000);
+      return () => clearTimeout(id);
+    }
+  }, [notice]);
+  const b = state?.board,
+    online = !!state?.online;
+  const all = Object.values(b?.items || {}).sort(
+    (a, b) => b.queued - a.queued || a.repo.name.localeCompare(b.repo.name),
+  );
+  const shown = all.filter((i) =>
+    i.repo.name.toLowerCase().includes(filter.toLowerCase()),
+  );
+  const jobs = all.filter((i) => i.queued).length;
+  const active = online && b?.active;
+  const isUser = who && who !== "-";
   return (
     <main>
       <header>
-        <Triangle size={20} fill="#d4ccff" strokeWidth={0} />
+        <Triangle size={21} fill="#d4ccff" strokeWidth={0} />
         Priism Actions
         <span className="account mono">
-          {user ? "@" + user : loading ? "Connecting…" : "Signed out"}
+          {isUser ? "@" + who : who ? "Signed out" : "Connecting…"}
         </span>
       </header>
       <section className="intro">
         <div className="eyebrow mono">
           <i className={online ? "live" : ""} />
-          {online ? "ONLINE" : "OFFLINE"} · LINUX
+          {online ? (b?.error ? "RETRYING" : "ONLINE") : "OFFLINE"} ·{" "}
+          {online ? "BACKGROUND SERVICE" : "LINUX"}
         </div>
         <h1 className="display">
-          {busy
-            ? "Checking the latest commit…"
-            : online
-              ? "Watching for changes"
-              : "Run checks on this computer"}
+          {busy === "start"
+            ? "Finding repositories…"
+            : active
+              ? "Running " + active
+              : online
+                ? "Watching " +
+                  all.length +
+                  " " +
+                  (all.length === 1 ? "repository" : "repositories")
+                : "Run checks in the background"}
         </h1>
         <p className="lede">
           {online
-            ? "Checking the default branch every 30 seconds while the app is open."
-            : "Choose a trusted repository and set a limit for each job."}
+            ? "You can close this window. New commits on default branches are checked automatically."
+            : "Choose a GitHub account or organization. The first scan records current commits."}
         </p>
       </section>
-      <Presence show={!user && !loading}>
+      <Presence show={who === "-"}>
         <div className="btn-row">
           <button
             className="btn primary"
@@ -120,104 +182,254 @@ function App() {
           </button>
         </div>
       </Presence>
-      <section>
-        <label className="label" htmlFor="repo">
-          GitHub repository
-        </label>
-        <div className="search">
-          <GitBranch size={17} />
-          <input
-            id="repo"
-            value={repo}
-            disabled={busy || online}
-            placeholder="owner/repository"
-            onChange={(e) => {
-              edit(e.target.value.trim());
-              show(undefined);
-              prev.current = "";
-              stamp("");
-              fail("");
-            }}
-          />
-        </div>
-        <p className="help">
-          Only use code you trust. A commit can run its own priism-actions.sh
-          script.
-        </p>
-      </section>
-      <section>
-        <div className="label">
-          <Cpu size={16} />
-          Job limits
-        </div>
-        <div className="segmented">
-          {[1, 2, 4].map((n, i) => (
+      {online ? (
+        <section>
+          <div className="strip">
+            <div>
+              <b>{state.config.scope}</b>
+              <small>Watching</small>
+            </div>
+            <div>
+              <b>
+                {[1, 2, 4][level]} CPU · {[1, 2, 4][level]} GiB
+              </b>
+              <small>Linux limit</small>
+            </div>
+            <div>
+              <b>{Math.max(0, jobs - (active ? 1 : 0))}</b>
+              <small>Queued</small>
+            </div>
+            <div>
+              <b>{b?.last ? clock(b.last) : "—"}</b>
+              <small>Last scan</small>
+            </div>
+          </div>
+          <div className="btn-row">
             <button
-              key={i}
-              disabled={busy || online}
-              aria-pressed={i === level}
-              className={i === level ? "pick" : ""}
-              onClick={() => select(i)}
+              disabled={!!busy || !!active}
+              className="btn secondary grow"
+              onClick={() => control("stop")}
             >
-              {n} CPU · {n} GiB
+              <Pause size={15} />
+              Pause & edit
             </button>
-          ))}
+            <button
+              disabled={!!busy}
+              className="btn secondary"
+              onClick={() => control("refresh", "")}
+            >
+              <RefreshCw size={15} />
+              Scan now
+            </button>
+          </div>
+          <p className="help">
+            {scripts
+              ? "Private repos can run Linux scripts. Public repos use built-in checks."
+              : "All automatic jobs use built-in checks."}{" "}
+            {active ? "Pause after the job finishes." : ""}
+          </p>
+        </section>
+      ) : (
+        <>
+          <section>
+            <label className="label" htmlFor="owner">
+              GitHub owner or single repository
+            </label>
+            <div className="search">
+              <input
+                id="owner"
+                placeholder="owner or owner/repository"
+                value={scope}
+                disabled={!!busy}
+                onChange={(e) => edit(e.target.value)}
+              />
+            </div>
+            <p className="help">
+              Includes active, non-fork repositories you administer. New
+              projects join automatically.
+            </p>
+          </section>
+          <section>
+            <div className="label">
+              <Cpu size={16} />
+              Linux job limits
+            </div>
+            <div className="segmented">
+              {[1, 2, 4].map((n, i) => (
+                <button
+                  key={i}
+                  disabled={!!busy}
+                  aria-pressed={i === level}
+                  className={level === i ? "pick" : ""}
+                  onClick={() => select(i)}
+                >
+                  {n} CPU · {n} GiB
+                </button>
+              ))}
+            </div>
+            <label className="allow">
+              <input
+                type="checkbox"
+                checked={scripts}
+                disabled={!!busy}
+                onChange={(e) => allow(e.target.checked)}
+              />
+              Allow private repos to run priism-actions.sh automatically
+            </label>
+            <p className="help">
+              Enable only for trusted maintainers. Public repos get built-in
+              checks. Windows always requires approval.
+            </p>
+          </section>
+          <button
+            className="btn primary"
+            disabled={!state || !!busy || !isUser || !scope.trim()}
+            onClick={() => control("start")}
+          >
+            <Play size={16} />
+            Go online
+          </button>
+          <p className="help">
+            Starts a user service now and at sign-in. Pause to turn off
+            automatic startup.
+          </p>
+        </>
+      )}
+      {(error || (online && b?.error)) && (
+        <div className="err" role="alert">
+          {error || b?.error}
         </div>
-      </section>
-      <div className="btn-row">
-        <button
-          className="btn primary grow"
-          disabled={!online && !ready}
-          onClick={() => toggle(!online)}
-        >
-          {online ? (
-            <>
-              <Pause size={16} />
-              Stop watching
-            </>
-          ) : (
-            <>
-              <Play size={16} />
-              Go online
-            </>
+      )}
+      {notice && (
+        <div className="lede" role="status">
+          {notice}
+        </div>
+      )}
+      {online && (
+        <section>
+          <div className="search">
+            <Search size={17} />
+            <input
+              aria-label="Search repositories"
+              placeholder="Find a repository to run now"
+              value={filter}
+              onChange={(e) => {
+                search(e.target.value);
+                expand(true);
+                confirm(undefined);
+              }}
+            />
+            <button
+              className="quiet"
+              onClick={() => {
+                search("");
+                expand(!expanded);
+                confirm(undefined);
+              }}
+              aria-label="Toggle repository list"
+            >
+              {expanded ? "Close" : <ChevronDown size={17} />}
+            </button>
+          </div>
+          {expanded && (
+            <div className="repos">
+              {shown.map(({ repo: r, queued }) => (
+                <div key={r.id} className="row">
+                  <div>
+                    <b>{r.name}</b>
+                    <small>
+                      {r.private ? "Private" : "Public"} · {r.sha.slice(0, 8)}
+                      {queued ? " · Queued" : ""}
+                    </small>
+                  </div>
+                  <button
+                    className="btn secondary small"
+                    disabled={!!busy || !!queued}
+                    onClick={() => confirm({ repo: r, platform: "linux" })}
+                  >
+                    Linux
+                  </button>
+                  {state.windows && (
+                    <button
+                      className="btn secondary small"
+                      disabled={!!busy || !!queued}
+                      onClick={() => confirm({ repo: r, platform: "windows" })}
+                    >
+                      <Monitor size={14} />
+                      Windows
+                    </button>
+                  )}
+                </div>
+              ))}
+              {!shown.length && <p className="help">No matching repository.</p>}
+            </div>
           )}
-        </button>
-        <button
-          className="btn secondary"
-          disabled={!ready}
-          onClick={() => run(true)}
-        >
-          Run once
-        </button>
-      </div>
-      <Presence show={!!error}>
-        <div role="alert" className="err">
-          {error}
-        </div>
-      </Presence>
-      <section className="output" aria-live="polite">
+          {approval && (
+            <div className="output">
+              <strong>
+                Run {approval.repo.name} at {approval.repo.sha.slice(0, 8)}?
+              </strong>
+              <p className="lede">
+                {approval.platform === "windows"
+                  ? "Starts the Windows VM and runs priism-actions.cmd with network access. Only run trusted code. The VM has its own limits."
+                  : "Runs priism-actions.sh if present. Only approve a commit you trust."}
+              </p>
+              <div className="btn-row">
+                <button
+                  className="btn primary small"
+                  onClick={() => {
+                    search("");
+                    expand(false);
+                    void control(
+                      approval.platform,
+                      approval.repo.id + ":" + approval.repo.sha,
+                    );
+                  }}
+                >
+                  Run once
+                </button>
+                <button
+                  className="btn secondary small"
+                  onClick={() => confirm(undefined)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+      <section>
         <div className="label">
           <Terminal size={16} />
-          Latest check
-          <span className="account mono">{time && "Checked " + time}</span>
+          Recent checks
         </div>
-        {last && (
-          <div className={"result mono " + (last.passed ? "ok" : "bad")}>
-            {last.passed ? <CircleCheck size={16} /> : <CircleX size={16} />}
-            {last.passed ? "Passed" : "Failed"} · {last.sha.slice(0, 9)}
-          </div>
+        {!b?.history.length && (
+          <p className="help">
+            Waiting for a new commit. You can also choose a repository above to
+            run a check.
+          </p>
         )}
-        <pre>
-          {last?.log ||
-            (busy
-              ? "Reading source from GitHub…"
-              : "No output yet. Run once to test this setup.")}
-        </pre>
+        {b?.history.map((r, index) => (
+          <details className="run" key={r.time + r.name + r.platform + index}>
+            <summary className="row">
+              <span className={r.passed ? "ok" : "bad"}>
+                {r.passed ? <Check size={17} /> : <AlertCircle size={17} />}
+              </span>
+              <div>
+                <b>{r.name}</b>
+                <small>
+                  {r.platform} · {r.sha.slice(0, 8)} ·{" "}
+                  {r.passed ? "Passed" : "Failed"}
+                </small>
+              </div>
+              <small>{clock(r.time)}</small>
+              <ChevronDown size={15} />
+            </summary>
+            <pre>{r.log || "No output."}</pre>
+          </details>
+        ))}
       </section>
-      <footer className="help">
-        Jobs have no network access. Stopping the watch lets the current job
-        finish.
-      </footer>
     </main>
   );
 }

@@ -1,0 +1,19 @@
+query Projects($owner: String!, $cursor: String) {
+  viewer { login }
+  repositoryOwner(login: $owner) {
+    id
+    login
+    ... on Organization { viewerIsAMember }
+    repositories(first: 100, after: $cursor, ownerAffiliations: [OWNER],
+                 isArchived: false, isFork: false, orderBy: {field: NAME, direction: ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        nameWithOwner
+        isPrivate
+        viewerPermission
+        defaultBranchRef { target { oid } }
+      }
+    }
+  }
+}

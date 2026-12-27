@@ -1,46 +1,77 @@
 # Priism Actions
 
-Run a trusted GitHub repository's checks on your own Linux computer. Pick a CPU and memory budget, go online and see the latest result in the desktop app. This early prototype runs independently of GitHub Actions.
+Use one Linux computer to check the default branches of all the GitHub projects you administer. Pick a personal account or an organization once. The desktop app discovers projects, and a systemd user service watches for changes after the window closes.
 
-## Try it
+**Version 0.2 is an early Linux prototype.** It runs local checks independently of GitHub Actions. It does not interpret workflow YAML, take jobs from GitHub's runner queue, report checks back to pull requests or deploy applications.
 
-1. Install the amd64 Debian package or build from source below. The test machine runs Pop!_OS with a systemd user session and working Bubblewrap user namespaces.
-2. Open Priism Actions. It uses your active GitHub CLI account for github.com. If needed, choose **Sign in with GitHub**, complete the CLI's browser flow in the terminal, then choose **Refresh account**.
-3. Enter a repository you trust in the form `owner/repository`. Review its default branch and who can change it before enabling automatic checks.
-4. Choose a limit. Each job gets 1, 2 or 4 CPU equivalents and the same number of GiB of RAM.
-5. Choose **Run once** for one check. **Go online** checks immediately and polls every 30 seconds while the window is open. **Stop watching** lets the current job finish.
+## Getting started
 
-Only the latest observed default-branch commit runs. Intermediate pushes may be skipped. Changing the limit and selecting **Run once** reruns the same commit. The app remembers the repository and limit on this device. Reopening starts offline.
+1. Install the amd64 Debian package, or build from source below. Open **Priism Actions**. The app uses the active github.com account in GitHub CLI. If needed, click **Sign in with GitHub**, finish the terminal and browser flow, then click **Refresh account**.
+2. Your username appears automatically. Enter an organization you belong to instead, or type `owner/repository` to watch just one project. Priism watches one scope at a time.
+3. Pick a Linux limit. One CPU equivalent and 1 GiB of memory is the starting point. Only allow private scripts if you trust everyone who can change those default branches.
+4. Click **Go online**. The first scan records the current commits. It does not download every project. Use the repository search to run an immediate check. Expand any result to see its output.
+5. Close the window. The service stays online and starts with the user session. **Pause & edit** stops the service and disables automatic startup. To migrate to an organization, pause, replace the username with the organization name and go online again. Switching scope replaces the local watch list and history.
 
-## Define a job
+If GitHub CLI needs an unlocked desktop keyring, discovery may have to wait until you sign in. You can open the app to see connection errors. Keep the installed executable in place while the service is enabled. Pause before uninstalling.
 
-Commit a file named `priism-actions.sh` at the repository root. Use POSIX shell commands available under the host's /usr. For example, a project with Python standard-library tests could use the following.
+## What runs
+
+- Every minute while idle, one GitHub GraphQL query per 100 projects reads default-branch commit IDs. Only repositories with admin access are included. Empty repositories, archives and forks are skipped. Organization policies and GitHub CLI permissions can restrict the visible list.
+- A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. A long job delays the next scan. Busy or sleeping computers can miss intermediate revisions.
+- Public projects get built-in source checks by default. These check that files exist, run Bash syntax checks on .sh files and parse strict JSON files. A pass says nothing about application behavior. Files that use nonstandard JSON extensions such as comments may fail.
+- For trusted private projects, automatic scripts can be enabled or disabled for the entire scope. A root-level `priism-actions.sh` runs through `/bin/sh -e` instead of the built-in checks. A manual Linux run authorizes the selected commit's script even in a public repository. Review it first.
+- The Linux shell can use tools under /usr. No dependency downloads, persistent caches or home-directory tools are available in a job. The source is a GitHub archive pinned to one commit, without Git history. The following example works with standard-library Python tests.
 
 ```sh
 set -eu
 python3 -I -m unittest discover -s tests
 ```
 
-The app fetches a GitHub archive pinned to the observed commit. It extracts the source into temporary memory-backed storage and runs `/bin/sh -e ./priism-actions.sh`. A zero exit status passes. This repository includes its own small smoke check. Without a script, the app only checks that files exist and checks shell syntax and JSON parsing where applicable. That fallback does not build or test your app.
+## Optional Windows VM
 
-The terminal equivalent uses the smallest budget.
+Windows runs are manual. They require a trusted guest with OpenSSH, tar and a writable home directory. The guest uses its own CPU and memory settings and may have network access and persistent credentials. It does not get the Linux sandbox. **Only approve trusted Windows commits.**
+
+1. Confirm key-based SSH and SCP work, and verify the guest host key on the Linux machine.
+2. Copy [the example adapter](adapters/windows-ssh) to `~/.config/priism-actions/windows-ssh`. Make it executable. Create an executable `~/.config/priism-actions/windows` wrapper using local settings like the example below. Omit the unit for an always-on guest.
+3. Commit a root-level `priism-actions.cmd` to a trusted project. Return a nonzero exit code on failure. Search for the project and choose **Windows**. The guest starts on demand if a unit is configured. Only the selected commit archive is copied. The adapter removes its temporary directory on normal exit.
 
 ```sh
-priism-actions --check=OWNER/REPOSITORY
+#!/bin/sh
+export PRIISM_WINDOWS_HOST=builder@127.0.0.1
+export PRIISM_WINDOWS_PORT=2222
+export PRIISM_WINDOWS_KEY="$HOME/.ssh/windows_builder"
+export PRIISM_WINDOWS_UNIT=windows-build.service
+exec "$HOME/.config/priism-actions/windows-ssh" "$@"
 ```
 
-## Trust and limits
+If the VM has an idle shutdown timer, have it treat a held lock at `$XDG_RUNTIME_DIR/priism-actions-windows.lock` as activity. The adapter waits up to three minutes for SSH. The host stops waiting after 15 minutes. A broken SSH connection or host shutdown can leave a process or directory in the guest. Check it before retrying. Priism does not automatically replay interrupted Windows jobs.
 
-**Use only repositories and maintainers you trust.** Any change on a watched default branch can introduce executable code. Do not use this prototype for untrusted pull requests or as a production security boundary.
+## Reliability and privacy
 
-- The desktop process calls GitHub CLI outside the job. The job runs with a cleared environment, private process and network namespaces, temporary storage, a minimal /dev and read-only access to the host's /usr and source archive. It shares the host kernel. Tools installed only in your home directory are unavailable.
-- Downloads are limited to 128 MiB compressed and 90 seconds. The job has five minutes, up to 128 tasks and no external network. The systemd user service applies the selected limits on supported hosts. The source and its extracted files count toward the resources required. There is no fallback to executing jobs directly on the desktop.
-- One job runs at a time per app process. Output is capped at 32 KiB per stream and shown after completion. Avoid printing sensitive data. Closing the window stops polling. A started systemd job may finish after the window closes.
-- No GitHub workflow YAML, GitHub check reporting, deployment credentials, shared queue, tray service, remote dashboard or automatic startup yet. Dependencies requiring network access need a different build environment.
+The service saves the queue, current revisions and up to 12 recent results under `~/.local/state/priism-actions` in a user-only directory. Repositories are tracked by GitHub ID. GitHub credentials stay with the CLI. Logs are local plaintext. Avoid printing secrets. The app uses a service definition at `~/.config/systemd/user/priism-actions.service`.
+
+GitHub discovery errors delay the next scan with increasing waits up to eight minutes. The worker keeps its prior queue and pauses dispatch until discovery succeeds with the same GitHub identity. Linux download and launch errors get three retries. Failing tests stay failed until another change or manual run. An interrupted Linux job can be repeated after restart, so keep checks safe to repeat.
+
+Linux jobs run inside Bubblewrap with private network and process namespaces, a cleared environment, temporary workspace, minimal devices and read-only access to /usr and the input archive. They share the host kernel. This is for trusted projects, not hostile code. The systemd job limits are five minutes, 128 tasks, no swap and the selected CPU and RAM budget. Downloads are limited to 128 MiB compressed and 90 seconds. Logs are capped at 32 KiB per stream. These limits apply to the Linux job, not the desktop app or the Windows guest.
+
+## Terminal commands
+
+```sh
+# Start watching all eligible projects with the smallest budget and private scripts enabled
+priism-actions --enable OWNER
+# Queue a trusted revision from the most recent scan
+priism-actions --queue OWNER/REPOSITORY linux
+priism-actions --queue OWNER/REPOSITORY windows
+systemctl --user status priism-actions
+journalctl --user -u priism-actions
+priism-actions --pause
+```
+
+For a separate one-off Linux check with permission to execute the project script, run `priism-actions --check=OWNER/REPOSITORY`. This bypasses the service queue.
 
 ## Build and test
 
-Use a recent Rust toolchain, Node.js 22.12+ or 24, npm, the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/), GitHub CLI, Python 3, Bash, GNU tar, gzip, util-linux, systemd and Bubblewrap. The login button uses x-terminal-emulator. Existing CLI sessions also work without opening a terminal.
+Use recent Rust, Node.js 22.12+ or 24, npm, the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/), GitHub CLI, Python 3, Bash, GNU tar, gzip, util-linux, systemd and Bubblewrap. The login button uses x-terminal-emulator. Tests need a working systemd user session and Bubblewrap user namespaces. The optional Windows adapter needs OpenSSH client tools.
 
 ```sh
 npm ci
@@ -49,10 +80,6 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npm run tauri -- build --bundles deb
 ```
 
-Find the package under `src-tauri/target/release/bundle/deb/`. For development run `npm run tauri -- dev`. Integration tests actually start local jobs and require the systemd user session and Bubblewrap. They do not use GitHub.
+Install the package from `src-tauri/target/release/bundle/deb/`. Use `npm run tauri -- dev` for development. Enabling the service uses the path of the executable that started it. Pause a development service before replacing or cleaning its binary.
 
-## Credits
-
-The desktop design and build setup adapt [KeyHandoff](https://github.com/junovhs/keyhandoff). See [NOTICE](NOTICE) for attribution. The local scheduler, GitHub CLI integration and job launcher are specific to this prototype.
-
-Licensed under [Apache 2.0](LICENSE).
+The design and build setup adapt [KeyHandoff](https://github.com/junovhs/keyhandoff). See [NOTICE](NOTICE) and the [Apache 2.0 license](LICENSE).

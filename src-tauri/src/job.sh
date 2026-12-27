@@ -1,11 +1,11 @@
 exec 2>&1
 tar xzf /input.tgz --strip-components=1 --no-same-owner
 echo "Source unpacked in temporary storage."
-if test -f priism-actions.sh; then
+if test "$1" = trusted && test -f priism-actions.sh; then
   echo "Running priism-actions.sh"
   exec /bin/sh -e ./priism-actions.sh
 fi
-echo "No priism-actions.sh found. Checking source files only."
+echo "Built-in checks only. No project script executed."
 echo "Source contains $(find . -type f | wc -l) files."
 test -n "$(find . -type f -print -quit)"
 find . -type f -name '*.sh' -exec /bin/bash -c 'for f; do bash -n "$f" || exit 1; done' sh {} +

@@ -1,10 +1,10 @@
+mod runner;
 use std::{
     io::{Read, Write},
     process::{Command, Stdio},
-    sync::Mutex,
 };
 type Result<T> = std::result::Result<T, String>;
-static ACTIVE: Mutex<()> = Mutex::new(());
+
 fn err(e: std::io::Error) -> String {
     e.to_string()
 }
@@ -71,8 +71,7 @@ struct Run {
     passed: bool,
     log: String,
 }
-fn execute(repo: String, level: usize, previous: String) -> Result<Option<Run>> {
-    let _guard = ACTIVE.try_lock().map_err(|_| "Already running")?;
+fn execute(repo: String, level: usize) -> Result<Run> {
     if !valid(&repo) || level > 2 {
         return Err("Use owner/repository and a valid resource limit.".into());
     }
@@ -80,8 +79,17 @@ fn execute(repo: String, level: usize, previous: String) -> Result<Option<Run>> 
     if sha.len() != 40 || !sha.bytes().all(|x| x.is_ascii_hexdigit()) {
         return Err("Missing commit".into());
     }
-    if previous == sha {
-        return Ok(None);
+    run_at(&repo, &sha, level, true, None)
+}
+fn run_at(
+    repo: &str,
+    sha: &str,
+    level: usize,
+    script: bool,
+    windows: Option<std::path::PathBuf>,
+) -> Result<Run> {
+    if !valid(repo) || level > 2 || sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid job".into());
     }
     let tmp = tempfile::tempdir().map_err(err)?;
     let archive = tmp.path().join("source.tar.gz");
@@ -105,70 +113,91 @@ fn execute(repo: String, level: usize, previous: String) -> Result<Option<Run>> 
     if !status.success() {
         return Err("Could not download source. Limit is 128 MiB or 90 seconds.".into());
     }
-    let (passed, log) = sandbox(&archive, level)?;
-    Ok(Some(Run { sha, passed, log }))
+    let (passed, log) = if let Some(adapter) = windows {
+        let mut cmd = Command::new("timeout");
+        cmd.args(["--kill-after=10", "900"])
+            .arg(adapter)
+            .arg(&archive);
+        collect(cmd)?
+    } else {
+        sandbox(&archive, level, script)?
+    };
+    Ok(Run {
+        sha: sha.into(),
+        passed,
+        log,
+    })
 }
-fn sandbox(archive: &std::path::Path, level: usize) -> Result<(bool, String)> {
+fn sandbox(archive: &std::path::Path, level: usize, script: bool) -> Result<(bool, String)> {
     let n = [1, 2, 4][level];
-    let mut child = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--pipe",
-            "--wait",
-            "--quiet",
-            "--collect",
-            "-p",
-            "RuntimeMaxSec=300",
-            "-p",
-            "TasksMax=128",
-            "-p",
-            "MemorySwapMax=0",
-            "-p",
-            &format!("CPUQuota={n}00%"),
-            "-p",
-            &format!("MemoryMax={n}G"),
-            "/usr/bin/bwrap",
-            "--unshare-all",
-            "--die-with-parent",
-            "--new-session",
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/bin:/bin",
-            "--setenv",
-            "HOME",
-            "/tmp",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/bin",
-            "/bin",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--tmpfs",
-            "/work",
-            "--ro-bind",
-        ])
-        .arg(archive)
-        .args([
-            "/input.tgz",
-            "--chdir",
-            "/work",
-            "/bin/sh",
-            "-ec",
-            include_str!("job.sh"),
-        ])
+    let mut cmd = Command::new("systemd-run");
+    if std::env::args().nth(1).as_deref() == Some("--worker") {
+        cmd.args(["-p", "PartOf=priism-actions.service"]);
+    }
+    cmd.args([
+        "--user",
+        "--pipe",
+        "--wait",
+        "--quiet",
+        "--collect",
+        "-p",
+        "RuntimeMaxSec=300",
+        "-p",
+        "TasksMax=128",
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        &format!("CPUQuota={n}00%"),
+        "-p",
+        &format!("MemoryMax={n}G"),
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--tmpfs",
+        "/work",
+        "--ro-bind",
+    ])
+    .arg(archive)
+    .args([
+        "/input.tgz",
+        "--chdir",
+        "/work",
+        "/bin/sh",
+        "-ec",
+        include_str!("job.sh"),
+        "check",
+        if script { "trusted" } else { "builtin" },
+    ]);
+    collect(cmd)
+}
+fn collect(mut cmd: Command) -> Result<(bool, String)> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -198,33 +227,39 @@ fn sandbox(archive: &std::path::Path, level: usize) -> Result<(bool, String)> {
         ),
     ))
 }
-#[tauri::command]
-async fn check(repo: String, level: usize, previous: String) -> Result<Option<Run>> {
-    tauri::async_runtime::spawn_blocking(move || execute(repo, level, previous))
-        .await
-        .map_err(|e| e.to_string())?
-}
 fn main() {
+    if let Some(r) = runner::cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        if let Err(e) = r {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return;
+    }
     if let Some(repo) = std::env::args()
         .nth(1)
         .filter(|a| a.starts_with("--check="))
     {
-        match execute(repo[8..].into(), 0, String::new()) {
-            Ok(Some(run)) => {
+        match execute(repo[8..].into(), 0) {
+            Ok(run) => {
                 println!("{}\n{}", run.sha, run.log);
                 if !run.passed {
                     std::process::exit(1)
                 }
             }
-            _ => {
-                eprintln!("Could not run check");
+            Err(e) => {
+                eprintln!("Could not run check: {e}");
                 std::process::exit(2)
             }
         }
         return;
     }
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![account, login, check])
+        .invoke_handler(tauri::generate_handler![
+            account,
+            login,
+            runner::status,
+            runner::control
+        ])
         .run(tauri::generate_context!())
         .expect("desktop runtime");
 }
@@ -255,10 +290,13 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            let (success, log) = sandbox(&a, 0).unwrap();
+            let (success, log) = sandbox(&a, 0, true).unwrap();
             assert_eq!(success, ok, "{log}");
             assert!(log.contains("priism-actions.sh"), "{log}");
-            if ok {
+            if !ok {
+                let (passed, log) = sandbox(&a, 0, false).unwrap();
+                assert!(passed && log.contains("Built-in checks only"), "{log}");
+            } else {
                 assert!(log.contains("isolated"))
             }
         }
@@ -282,7 +320,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let (ok, log) = sandbox(&a, 1).unwrap();
+        let (ok, log) = sandbox(&a, 1, true).unwrap();
         assert!(ok && log.contains("Desktop sources"), "{log}");
     }
 }

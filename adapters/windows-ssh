@@ -1,0 +1,29 @@
+#!/bin/bash
+# Example adapter for an existing Windows OpenSSH guest. Invoke for trusted code only.
+set -euo pipefail
+: "${PRIISM_WINDOWS_HOST:?Set the SSH user and host}"
+: "${PRIISM_WINDOWS_KEY:?Set the SSH key path}"
+port=${PRIISM_WINDOWS_PORT:-22}
+unit=${PRIISM_WINDOWS_UNIT:-}
+archive=$1
+# An advisory lock lets a VM manager detect activity without stale flag files.
+exec 9>"${XDG_RUNTIME_DIR:?}/priism-actions-windows.lock"
+flock -n 9 || { echo 'Windows is busy.'; exit 1; }
+opts=(-i "$PRIISM_WINDOWS_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ForwardAgent=no)
+remote() { ssh -nT -p "$port" "${opts[@]}" "$PRIISM_WINDOWS_HOST" "$@"; }
+if [[ -n $unit ]]; then
+  systemctl --user start "$unit"
+fi
+echo "Connecting to Windows…"
+deadline=$((SECONDS+180))
+until remote 'cmd /c ver' 2>/dev/null; do
+  if ((SECONDS>deadline)); then echo 'Windows did not answer within three minutes. Check SSH and the VM.'; exit 1; fi
+  sleep 4
+done
+job="priism-$(cat /proc/sys/kernel/random/uuid)"
+remote "cmd /c mkdir $job"
+cleanup() { remote "cmd /c rmdir /s /q $job" || echo "Clean up the guest folder $job manually."; }
+trap cleanup EXIT
+scp -q -P "$port" "${opts[@]}" "$archive" "$PRIISM_WINDOWS_HOST:$job/input.tgz"
+# Use the generated folder name only. No repository strings enter the remote command.
+remote "cmd /c \"cd $job && mkdir src && tar -xzf input.tgz --strip-components=1 -C src && cd src && if exist priism-actions.cmd (call .\\priism-actions.cmd) else (echo No priism-actions.cmd. Source extraction only. & exit /b 2)\""
