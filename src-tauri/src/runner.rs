@@ -66,6 +66,8 @@ struct Record {
     name: String,
     platform: String,
     sha: String,
+    #[serde(default)]
+    stage: Stage,
     passed: bool,
     log: String,
     time: u64,
@@ -122,15 +124,15 @@ impl Board {
         } else {
             "Linux"
         };
-        let (passed, log) = match result {
-            Ok(r) => (r.passed, r.log),
+        let (stage, passed, log) = match result {
+            Ok(r) => (r.stage, r.passed, r.log),
             Err(e) if item.attempt < 3 && platform == "Linux" => {
                 row.attempt += 1;
                 row.retry = t + 30 * 2u64.pow(item.attempt);
                 self.error = format!("{} · {e} Retrying shortly.", item.repo.name);
                 return;
             }
-            Err(e) => (false, e),
+            Err(e) => (Stage::Setup, false, e),
         };
         row.done = item.repo.sha.clone();
         row.queued = 0;
@@ -142,6 +144,7 @@ impl Board {
             Record {
                 name: item.repo.name,
                 sha: item.repo.sha,
+                stage,
                 passed,
                 log,
                 time: t,
@@ -497,6 +500,7 @@ mod tests {
         b.finish(
             queued,
             Ok(Run {
+                stage: Stage::Tests,
                 passed: false,
                 log: "test failed".into(),
                 sha: "latest".into(),
@@ -505,7 +509,12 @@ mod tests {
         );
         b.reconcile(vec![repo("4", "latest")], 7);
         assert!(b.ready(7).is_none());
-        assert!(!b.history[0].passed)
+        assert_eq!(b.history[0].stage, Stage::Tests);
+        assert!(!b.history[0].passed);
+        let mut legacy = serde_json::to_value(&b.history[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("stage");
+        let restored: Record = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.stage, Stage::Unknown);
     }
     #[test]
     fn restart_retries_then_recovers() {

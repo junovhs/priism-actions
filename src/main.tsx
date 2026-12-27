@@ -23,6 +23,7 @@ type Item = { repo: Repo; queued: number; retry: number };
 type Run = {
   name: string;
   sha: string;
+  stage?: "source" | "tests" | "script" | "adapter" | "setup" | "unknown";
   passed: boolean;
   log: string;
   time: number;
@@ -41,6 +42,26 @@ type Status = {
     active: string;
   };
 };
+function stageSummary({ stage, passed }: Run) {
+  const outcome = passed ? "passed" : "failed";
+  switch (stage) {
+    case "source":
+      return `Source checks ${outcome} · Tests, build and deployment not run`;
+    case "tests":
+      return passed
+        ? "Tests passed · Build and deployment not run"
+        : "Tests failed · Build and deployment blocked";
+    case "script":
+      return `Project script ${outcome} · Individual stages unknown`;
+    case "adapter":
+      return `Windows adapter ${outcome} · Individual stages unknown`;
+    case "setup":
+      return "Job setup failed · Stages unknown";
+    default:
+      return `Check ${outcome} · Stages unknown`;
+  }
+}
+
 const clock = (t: number) =>
   new Date(t * 1000).toLocaleTimeString([], {
     hour: "2-digit",
@@ -419,8 +440,10 @@ function App() {
               <div>
                 <b>{r.name}</b>
                 <small>
-                  {r.platform} · {r.sha.slice(0, 8)} ·{" "}
-                  {r.passed ? "Passed" : "Failed"}
+                  {stageSummary(r)}
+                </small>
+                <small>
+                  {r.platform} · {r.sha.slice(0, 8)}
                 </small>
               </div>
               <small>{clock(r.time)}</small>

@@ -20,7 +20,9 @@ If GitHub CLI needs an unlocked desktop keyring, discovery may have to wait unti
 - A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. A long job delays the next scan. Busy or sleeping computers can miss intermediate revisions.
 - Public projects get built-in source checks by default. These check that files exist, run Bash syntax checks on .sh files and parse strict JSON files. A pass says nothing about application behavior. Files that use nonstandard JSON extensions such as comments may fail.
 - For trusted private projects, automatic scripts can be enabled or disabled for the entire scope. A root-level `priism-actions.sh` runs through `/bin/sh -e` instead of the built-in checks. A manual Linux run authorizes the selected commit's script even in a public repository. Review it first.
-- The Linux shell can use tools under /usr. No dependency downloads, persistent caches or home-directory tools are available in a job. The source is a GitHub archive pinned to one commit, without Git history. The following example works with standard-library Python tests.
+- Recent checks shows what each result covers. For a Linux script that only runs tests, put `# priism-stage: tests` on the first line of `priism-actions.sh`. The dashboard uses its exit status as the test result. A failure shows build and deployment as blocked. Use this label only for test-only scripts. Other scripts and Windows adapters report their overall exit status, with individual stages marked unknown. Older results also show unknown stages.
+
+The Linux shell can use tools under /usr. No dependency downloads, persistent caches or home-directory tools are available in a job. The source is a GitHub archive pinned to one commit, without Git history. The following example works with standard-library Python tests.
 
 ```sh
 set -eu

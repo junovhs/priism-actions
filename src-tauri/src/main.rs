@@ -65,9 +65,22 @@ fn valid(repo: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
+#[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Stage {
+    #[default]
+    Unknown,
+    Source,
+    Tests,
+    Script,
+    Adapter,
+    Setup,
+}
+
 #[derive(serde::Serialize, Debug)]
 struct Run {
     sha: String,
+    stage: Stage,
     passed: bool,
     log: String,
 }
@@ -113,22 +126,24 @@ fn run_at(
     if !status.success() {
         return Err("Could not download source. Limit is 128 MiB or 90 seconds.".into());
     }
-    let (passed, log) = if let Some(adapter) = windows {
+    let (stage, passed, log) = if let Some(adapter) = windows {
         let mut cmd = Command::new("timeout");
         cmd.args(["--kill-after=10", "900"])
             .arg(adapter)
             .arg(&archive);
-        collect(cmd)?
+        let (passed, log) = collect(cmd)?;
+        (Stage::Adapter, passed, log)
     } else {
         sandbox(&archive, level, script)?
     };
     Ok(Run {
         sha: sha.into(),
+        stage,
         passed,
         log,
     })
 }
-fn sandbox(archive: &std::path::Path, level: usize, script: bool) -> Result<(bool, String)> {
+fn sandbox(archive: &std::path::Path, level: usize, script: bool) -> Result<(Stage, bool, String)> {
     let n = [1, 2, 4][level];
     let mut cmd = Command::new("systemd-run");
     if std::env::args().nth(1).as_deref() == Some("--worker") {
@@ -194,7 +209,16 @@ fn sandbox(archive: &std::path::Path, level: usize, script: bool) -> Result<(boo
         "check",
         if script { "trusted" } else { "builtin" },
     ]);
-    collect(cmd)
+    let (passed, log) = collect(cmd)?;
+    // Only the launcher’s first line identifies the stage. Ignore project output.
+    let stage = match log.lines().next() {
+        Some("Running priism-actions.sh (tests)") => Stage::Tests,
+        Some("Running priism-actions.sh") => Stage::Script,
+        Some("Built-in checks only. No project script executed.") => Stage::Source,
+        _ if !passed => Stage::Setup,
+        _ => Stage::Unknown,
+    };
+    Ok((stage, passed, log))
 }
 fn collect(mut cmd: Command) -> Result<(bool, String)> {
     let mut child = cmd
@@ -277,7 +301,15 @@ mod tests {
     fn limits_and_failure() {
         let isolated =
             r#"test ! -e /home && test -z "$GH_TOKEN" && test ! -e /etc/passwd && echo isolated"#;
-        for (script, ok) in [(isolated, true), ("exit 7", false)] {
+        for (script, ok, expected) in [
+            (isolated, true, Stage::Script),
+            ("# priism-stage: tests\ntest 1 = 2", false, Stage::Tests),
+            (
+                "echo 'Running priism-actions.sh (tests)'\nexit 7",
+                false,
+                Stage::Script,
+            ),
+        ] {
             let d = tempfile::tempdir().unwrap();
             let a = d.path().join("input.tgz");
             std::fs::write(d.path().join("priism-actions.sh"), script).unwrap();
@@ -290,11 +322,13 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            let (success, log) = sandbox(&a, 0, true).unwrap();
+            let (stage, success, log) = sandbox(&a, 0, true).unwrap();
+            assert_eq!(stage, expected);
             assert_eq!(success, ok, "{log}");
             assert!(log.contains("priism-actions.sh"), "{log}");
             if !ok {
-                let (passed, log) = sandbox(&a, 0, false).unwrap();
+                let (stage, passed, log) = sandbox(&a, 0, false).unwrap();
+                assert_eq!(stage, Stage::Source);
                 assert!(passed && log.contains("Built-in checks only"), "{log}");
             } else {
                 assert!(log.contains("isolated"))
@@ -320,7 +354,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let (ok, log) = sandbox(&a, 1, true).unwrap();
+        let (_, ok, log) = sandbox(&a, 1, true).unwrap();
         assert!(ok && log.contains("Desktop sources"), "{log}");
     }
 }

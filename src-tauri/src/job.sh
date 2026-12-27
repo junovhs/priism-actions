@@ -1,8 +1,11 @@
-exec 2>&1
 tar xzf /input.tgz --strip-components=1 --no-same-owner
-echo "Source unpacked in temporary storage."
+exec 2>&1
 if test "$1" = trusted && test -f priism-actions.sh; then
-  echo "Running priism-actions.sh"
+  if head -n 1 priism-actions.sh | grep -qxF '# priism-stage: tests'; then
+    echo "Running priism-actions.sh (tests)"
+  else
+    echo "Running priism-actions.sh"
+  fi
   exec /bin/sh -e ./priism-actions.sh
 fi
 echo "Built-in checks only. No project script executed."
