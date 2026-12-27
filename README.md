@@ -17,7 +17,7 @@ If GitHub CLI needs an unlocked desktop keyring, discovery may have to wait unti
 ## What runs
 
 - About once a minute, including during jobs, one GitHub GraphQL query per 100 projects reads default-branch commit IDs. Search the repository list to see why a visible project was excluded (archived, fork, no default branch or missing admin access). GitHub permissions can hide repositories entirely. A complete empty scan clears the queue. An incomplete scan pauses dispatch until discovery succeeds.
-- A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. The worker keeps scanning during a job and saves newer revisions separately. The dashboard flags scans more than two minutes old. Busy or sleeping computers can miss intermediate revisions.
+- A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. The worker keeps scanning during a job and saves newer revisions separately. The dashboard flags scans more than two minutes old. Recent checks records observed revisions that were superseded or cancelled before launch. Revisions between polls can still be missed.
 - All projects get built-in source checks by default. These check that files exist, run Bash syntax checks on .sh files and parse strict JSON files. A pass says nothing about application behavior. Files that use nonstandard JSON extensions such as comments may fail.
 - Trusted repositories enables automatic scripts for selected GitHub repository IDs. Changes to visibility or loss of access revoke individual grants. Trusted owner covers all eligible repositories, including public and future ones. Choose it only if you trust everyone who can update those default branches. After upgrading from the private-scripts checkbox, select a trust mode again. Older settings default to built-in checks. A root-level `priism-actions.sh` runs through `/bin/sh -e` instead of the built-in checks. A manual Linux run authorizes the selected commit's script even in a public repository. Review it first. Manual queue requests trigger a fresh GitHub scan. Unused approval expires after 15 minutes or when the worker restarts. A changed revision or visibility invalidates approval.
 - Recent checks shows what each result covers. For a Linux script that only runs tests, put `# priism-stage: tests` on the first line of `priism-actions.sh`. The dashboard uses its exit status as the test result. A failure shows build and deployment as blocked. Use this label only for test-only scripts. Other scripts and Windows adapters report their overall exit status, with individual stages marked unknown. Older results also show unknown stages.
@@ -68,12 +68,14 @@ priism-actions --enable OWNER --trust-owner
 # Queue a trusted revision from the most recent scan
 priism-actions --queue OWNER/REPOSITORY linux
 priism-actions --queue OWNER/REPOSITORY windows
+# Cancel a waiting job
+priism-actions --cancel OWNER/REPOSITORY
 systemctl --user status priism-actions
 journalctl --user -u priism-actions
 priism-actions --pause
 ```
 
-For a separate one-off Linux check with permission to execute the project script, run `priism-actions --check=OWNER/REPOSITORY`. This bypasses the service queue.
+For a separate one-off Linux check with permission to execute the project script, run `priism-actions --check=OWNER/REPOSITORY`. It shares the worker’s job lock and returns a busy error if another job is running.
 
 ## Build and test
 

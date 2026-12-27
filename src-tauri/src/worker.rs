@@ -88,10 +88,17 @@ pub(super) fn run() -> Result<()> {
         }
         if failures == 0 {
             if let Some(item) = b.ready(now()) {
+                let Some(slot) = job_slot()? else {
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                };
                 b.start(item.clone());
                 save("board.json", &b)?;
                 let config = c.clone();
-                job = Some(thread::spawn(move || execute_item(item, config)));
+                job = Some(thread::spawn(move || {
+                    let _slot = slot;
+                    execute_item(item, config)
+                }));
             }
         }
         thread::sleep(Duration::from_secs(2))

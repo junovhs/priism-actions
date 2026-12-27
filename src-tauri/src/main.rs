@@ -75,6 +75,8 @@ enum Stage {
     Script,
     Adapter,
     Setup,
+    Skipped,
+    Cancelled,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -88,6 +90,8 @@ fn execute(repo: String, level: usize) -> Result<Run> {
     if !valid(&repo) || level > 2 {
         return Err("Use owner/repository and a valid resource limit.".into());
     }
+    let _slot =
+        runner::job_slot()?.ok_or("Another job is running. Wait for it or queue this check.")?;
     let sha = api(&format!("repos/{repo}/commits/HEAD"), ".sha")?;
     if sha.len() != 40 || !sha.bytes().all(|x| x.is_ascii_hexdigit()) {
         return Err("Missing commit".into());

@@ -27,7 +27,7 @@ type Item = { repo: Repo; queued: number; retry: number };
 type Run = {
   name: string;
   sha: string;
-  stage?: "source" | "tests" | "script" | "adapter" | "setup" | "unknown";
+  stage?: "source" | "tests" | "script" | "adapter" | "setup" | "unknown" | "skipped" | "cancelled";
   passed: boolean;
   log: string;
   time: number;
@@ -47,11 +47,16 @@ type Status = {
     approval_notice?: string;
     next: number;
     active: string;
+    running?: Item;
   };
 };
 function stageSummary({ stage, passed }: Run) {
   const outcome = passed ? "passed" : "failed";
   switch (stage) {
+    case "skipped":
+      return "Skipped · No stages ran";
+    case "cancelled":
+      return "Cancelled before launch";
     case "source":
       return `Source checks ${outcome} · Tests, build and deployment not run`;
     case "tests":
@@ -164,6 +169,7 @@ function App() {
       await refresh();
       if (["linux", "windows"].includes(action))
         say("Requested. The worker will check GitHub before running.");
+      if (action === "cancel") say("Cancellation requested.");
       if (action === "refresh")
         say("Refresh requested. The last scan time will update shortly.");
     } catch (e) {
@@ -192,6 +198,7 @@ function App() {
   const stale = online && !!b?.last && Date.now() / 1000 - b.last > 120;
   const health = !online ? "OFFLINE" : b?.error ? "RETRYING" : stale ? "SCAN OVERDUE" : "ONLINE";
   const active = online && b?.active;
+  const running = (r: Repo) => b?.running?.repo.id === r.id && b.running.repo.sha === r.sha;
   const isUser = who && who !== "-";
   return (
     <main>
@@ -452,9 +459,18 @@ function App() {
                     <b>{r.name}</b>
                     <small>
                       {r.private ? "Private" : "Public"} · {r.sha.slice(0, 8)}
-                      {queued ? " · Queued" : ""}
+                      {running(r) ? " · Running" : queued ? " · Queued" : ""}
                     </small>
                   </div>
+                  {!!queued && !running(r) && (
+                    <button
+                      className="btn secondary small"
+                      disabled={!!busy}
+                      onClick={() => control("cancel", r.id + ":" + r.sha)}
+                    >
+                      Cancel
+                    </button>
+                  )}
                   <button
                     className="btn secondary small"
                     disabled={!!busy || !!queued}
@@ -537,9 +553,13 @@ function App() {
         {b?.history.map((r, index) => (
           <details className="run" key={r.time + r.name + r.platform + index}>
             <summary className="row">
-              <span className={r.passed ? "ok" : "bad"}>
-                {r.passed ? <Check size={17} /> : <AlertCircle size={17} />}
-              </span>
+              {r.stage === "skipped" || r.stage === "cancelled" ? (
+                <Pause size={17} />
+              ) : (
+                <span className={r.passed ? "ok" : "bad"}>
+                  {r.passed ? <Check size={17} /> : <AlertCircle size={17} />}
+                </span>
+              )}
               <div>
                 <b>{r.name}</b>
                 <small>

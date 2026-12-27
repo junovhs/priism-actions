@@ -24,6 +24,16 @@ fn root() -> PathBuf {
 fn windows() -> PathBuf {
     home().join(".config/priism-actions/windows")
 }
+pub(super) fn job_slot() -> Result<Option<fs::File>> {
+    init()?;
+    let file = fs::File::create(root().join("job.lock")).map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(err(e)),
+    }
+}
+
 fn save<T: Serialize>(name: &str, obj: &T) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(root()).map_err(err)?;
     serde_json::to_writer(&mut f, obj).map_err(|e| e.to_string())?;
@@ -109,7 +119,63 @@ fn current_approval(approved_at: u64, time: u64) -> bool {
 }
 
 impl Board {
+    fn is_running(&self, repo: &Repo) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|job| job.repo.id == repo.id && job.repo.sha == repo.sha)
+    }
+
+    fn record_unrun(&mut self, item: &Item, stage: Stage, reason: String, time: u64) {
+        self.history.insert(
+            0,
+            Record {
+                name: item.repo.name.clone(),
+                sha: item.repo.sha.clone(),
+                platform: if item.manual == "windows" {
+                    "Windows"
+                } else {
+                    "Linux"
+                }
+                .into(),
+                stage,
+                passed: false,
+                log: reason,
+                time,
+            },
+        );
+        self.history.truncate(12);
+    }
+
+    fn cancel(&mut self, request: Request, time: u64) -> Result<()> {
+        if request.session != self.session || self.is_running(&request.repo) {
+            return Err("The job has already started or the session changed.".into());
+        }
+        let item = self
+            .items
+            .get_mut(&request.repo.id)
+            .filter(|i| {
+                i.repo.sha == request.repo.sha && i.queued != 0 && i.queued == request.approved_at
+            })
+            .ok_or("Queue entry changed. Refresh and try again.")?;
+        let cancelled = item.clone();
+        item.queued = 0;
+        item.done = item.repo.sha.clone();
+        item.manual.clear();
+        item.retry = 0;
+        item.attempt = 0;
+        self.record_unrun(
+            &cancelled,
+            Stage::Cancelled,
+            "Cancelled before launch.".into(),
+            time,
+        );
+        Ok(())
+    }
+
     fn approve(&mut self, request: Request, time: u64) -> Result<()> {
+        if request.platform == "cancel" {
+            return self.cancel(request, time);
+        }
         if self.session.is_empty()
             || self.session != request.session
             || !current_approval(request.approved_at, time)
@@ -179,6 +245,14 @@ impl Board {
                 item.done = repo.sha.clone()
             }
             if item.repo.sha != repo.sha || item.repo.private != repo.private {
+                if item.queued != 0 && !self.is_running(&item.repo) {
+                    let reason = if item.repo.sha != repo.sha {
+                        format!("Superseded by {} before launch.", repo.sha)
+                    } else {
+                        "Repository visibility changed before launch.".into()
+                    };
+                    self.record_unrun(&item, Stage::Skipped, reason, time);
+                }
                 // A revision approval cannot survive a visibility change.
                 item.manual.clear();
                 item.attempt = 0;
@@ -191,6 +265,16 @@ impl Board {
             }
             item.repo = repo;
             self.items.insert(item.repo.id.clone(), item);
+        }
+        for removed in old.values() {
+            if removed.queued != 0 && !self.is_running(&removed.repo) {
+                self.record_unrun(
+                    removed,
+                    Stage::Skipped,
+                    "No longer eligible for this scan.".into(),
+                    time,
+                );
+            }
         }
         self.last = time;
         self.error.clear();
@@ -376,7 +460,7 @@ fn read_board(config: &Config) -> Result<Board> {
     Ok(board)
 }
 fn request(id: &str, platform: &str) -> Result<()> {
-    if !matches!(platform, "linux" | "windows" | "refresh") {
+    if !matches!(platform, "linux" | "windows" | "refresh" | "cancel") {
         return Err("Invalid platform".into());
     }
     if platform == "windows" && !windows().is_file() {
@@ -394,13 +478,17 @@ fn request(id: &str, platform: &str) -> Result<()> {
     if expected != item.repo.sha {
         return Err("Commit changed. Review the new revision.".into());
     }
+    let cancelling = platform == "cancel";
+    if cancelling && (item.queued == 0 || board.is_running(&item.repo)) {
+        return Err("Only a waiting job can be cancelled.".into());
+    }
     let request = Request {
         session: board.session.clone(),
         repo: item.repo.clone(),
         platform: platform.into(),
-        approved_at: now(),
+        approved_at: if cancelling { item.queued } else { now() },
     };
-    if board.session.is_empty() || item.queued != 0 {
+    if board.session.is_empty() || (!cancelling && item.queued != 0) {
         return Err("Wait for the worker to be ready and the project queue to clear.".into());
     }
     save(&format!("request-{id}-{platform}"), &request)
@@ -412,16 +500,11 @@ mod worker;
 pub async fn status() -> Result<Value> {
     let c: Config = load("config.json")?;
     let b = read_board(&c)?;
-    let queued =
-        b.items
-            .values()
-            .filter(|item| {
-                item.queued != 0
-                    && !b.running.as_ref().is_some_and(|job| {
-                        job.repo.id == item.repo.id && job.repo.sha == item.repo.sha
-                    })
-            })
-            .count();
+    let queued = b
+        .items
+        .values()
+        .filter(|item| item.queued != 0 && !b.is_running(&item.repo))
+        .count();
     Ok(serde_json::json!({
         "config": c, "board": b, "queued": queued,
         "online": ctl(&["is-active", "--quiet", UNIT]).is_ok(),
@@ -479,7 +562,7 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
         "--worker" => Some(worker::run()),
         "--enable" => Some(enable_cli(&args[1..])),
         "--pause" => Some(ctl(&["disable", "--now", UNIT])),
-        "--queue" => Some((|| {
+        "--queue" | "--cancel" => Some((|| {
             let b: Board = load("board.json")?;
             let item = b
                 .items
@@ -488,7 +571,11 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
                 .ok_or("Unknown project")?;
             request(
                 &format!("{}:{}", item.repo.id, item.repo.sha),
-                args.get(2).map(String::as_str).unwrap_or("linux"),
+                if args[0] == "--cancel" {
+                    "cancel"
+                } else {
+                    args.get(2).map(String::as_str).unwrap_or("linux")
+                },
             )
         })()),
         _ => None,
@@ -506,6 +593,37 @@ mod tests {
             private: true,
         }
     }
+    #[test]
+    fn cancellation_cannot_remove_a_newer_or_running_job() {
+        let mut board = Board::default();
+        board.reconcile(vec![repo("a", "1")], 1);
+        board.reconcile(vec![repo("a", "2")], 2);
+        let cancel = |sha| Request {
+            platform: "cancel".into(),
+            repo: repo("a", sha),
+            session: String::new(),
+            approved_at: 2,
+        };
+        board.reconcile(vec![repo("a", "3")], 3);
+        assert_eq!(board.history[0].stage, Stage::Skipped);
+        assert!(board.approve(cancel("2"), 4).is_err());
+        board.approve(cancel("3"), 4).unwrap();
+        assert_eq!(board.history[0].stage, Stage::Cancelled);
+        board.reconcile(vec![repo("a", "3")], 5);
+        assert!(board.ready(5).is_none());
+        board.reconcile(vec![repo("a", "4")], 6);
+        board.start(board.ready(6).unwrap());
+        assert!(board
+            .approve(
+                Request {
+                    approved_at: 6,
+                    ..cancel("4")
+                },
+                7
+            )
+            .is_err());
+    }
+
     #[test]
     fn baseline_then_latest_only() {
         let mut b = Board::default();
