@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Priism Actions",
+  "identifier": "dev.strangesystems.priism-actions",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Priism Actions",
+        "width": 720,
+        "height": 700,
+        "resizable": true,
+        "minWidth": 560,
+        "minHeight": 620,
+        "maximizable": true,
+        "decorations": true,
+        "shadow": true,
+        "center": true,
+        "visible": true,
+        "backgroundColor": "#000000"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb"
+    ],
+    "icon": [
+      "icons/icon.png"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "gh",
+          "bubblewrap",
+          "python3",
+          "util-linux",
+          "x-terminal-emulator",
+          "bash",
+          "tar",
+          "gzip",
+          "systemd"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+KeyHandoff
+Copyright 2026 Spencer Nunamaker (https://github.com/junovhs)
+
+KeyHandoff was created by Spencer Nunamaker. https://keyhandoff.dev
+
+"KeyHandoff" and the KeyHandoff logo are trademarks of Spencer Nunamaker.
+The Apache License grants no rights to them; see TRADEMARKS.md.
+
+Priism Actions adapts the Tauri and Vite setup, design tokens, styles,
+motion and Presence from KeyHandoff at ac862f3e0d1bbdd16ad7b220a67f7da2515b3b69.
+The configuration and selected styles have been modified for this application.

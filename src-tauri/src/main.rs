@@ -1,0 +1,288 @@
+use std::{
+    io::{Read, Write},
+    process::{Command, Stdio},
+    sync::Mutex,
+};
+type Result<T> = std::result::Result<T, String>;
+static ACTIVE: Mutex<()> = Mutex::new(());
+fn err(e: std::io::Error) -> String {
+    e.to_string()
+}
+fn api(path: &str, filter: &str) -> Result<String> {
+    let out = Command::new("timeout")
+        .args([
+            "30",
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            path,
+            "--jq",
+            filter,
+        ])
+        .output()
+        .map_err(err)?;
+    if !out.status.success() {
+        return Err(
+            "GitHub unavailable. Check your connection, sign-in and repository access.".into(),
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+#[tauri::command]
+async fn account() -> Result<String> {
+    api("user", ".login")
+}
+#[tauri::command]
+fn login() -> Result<()> {
+    Command::new("x-terminal-emulator")
+        .args([
+            "-e",
+            "gh",
+            "auth",
+            "login",
+            "--hostname",
+            "github.com",
+            "--web",
+            "--git-protocol",
+            "https",
+            "--skip-ssh-key",
+        ])
+        .spawn()
+        .map_err(err)?;
+    Ok(())
+}
+fn valid(repo: &str) -> bool {
+    let parts: Vec<_> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|s| {
+            !s.is_empty()
+                && s.len() <= 100
+                && !s.starts_with('-')
+                && *s != "."
+                && *s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+#[derive(serde::Serialize, Debug)]
+struct Run {
+    sha: String,
+    passed: bool,
+    log: String,
+}
+fn execute(repo: String, level: usize, previous: String) -> Result<Option<Run>> {
+    let _guard = ACTIVE.try_lock().map_err(|_| "Already running")?;
+    if !valid(&repo) || level > 2 {
+        return Err("Use owner/repository and a valid resource limit.".into());
+    }
+    let sha = api(&format!("repos/{repo}/commits/HEAD"), ".sha")?;
+    if sha.len() != 40 || !sha.bytes().all(|x| x.is_ascii_hexdigit()) {
+        return Err("Missing commit".into());
+    }
+    if previous == sha {
+        return Ok(None);
+    }
+    let tmp = tempfile::tempdir().map_err(err)?;
+    let archive = tmp.path().join("source.tar.gz");
+    let file = std::fs::File::create(&archive).map_err(err)?;
+    let status = Command::new("timeout")
+        .args([
+            "90",
+            "prlimit",
+            "--fsize=134217728",
+            "--",
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            &format!("repos/{repo}/tarball/{sha}"),
+        ])
+        .stdout(file)
+        .stderr(Stdio::null())
+        .status()
+        .map_err(err)?;
+    if !status.success() {
+        return Err("Could not download source. Limit is 128 MiB or 90 seconds.".into());
+    }
+    let (passed, log) = sandbox(&archive, level)?;
+    Ok(Some(Run { sha, passed, log }))
+}
+fn sandbox(archive: &std::path::Path, level: usize) -> Result<(bool, String)> {
+    let n = [1, 2, 4][level];
+    let mut child = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--pipe",
+            "--wait",
+            "--quiet",
+            "--collect",
+            "-p",
+            "RuntimeMaxSec=300",
+            "-p",
+            "TasksMax=128",
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            &format!("CPUQuota={n}00%"),
+            "-p",
+            &format!("MemoryMax={n}G"),
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/work",
+            "--ro-bind",
+        ])
+        .arg(archive)
+        .args([
+            "/input.tgz",
+            "--chdir",
+            "/work",
+            "/bin/sh",
+            "-ec",
+            include_str!("job.sh"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(err)?;
+    fn drain(stream: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut s = stream;
+            let mut b = Vec::new();
+            let _ = s.by_ref().take(32768).read_to_end(&mut b);
+            let mut rest = std::io::sink();
+            if std::io::copy(&mut s, &mut rest).unwrap_or(0) > 0 {
+                let _ = writeln!(b, "\n[output truncated]");
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    }
+    let out = drain(child.stdout.take().unwrap());
+    let errors = drain(child.stderr.take().unwrap());
+    let ok = child.wait().map_err(err)?.success();
+    Ok((
+        ok,
+        format!(
+            "{}{}",
+            out.join().unwrap_or_default(),
+            errors.join().unwrap_or_default()
+        ),
+    ))
+}
+#[tauri::command]
+async fn check(repo: String, level: usize, previous: String) -> Result<Option<Run>> {
+    tauri::async_runtime::spawn_blocking(move || execute(repo, level, previous))
+        .await
+        .map_err(|e| e.to_string())?
+}
+fn main() {
+    if let Some(repo) = std::env::args()
+        .nth(1)
+        .filter(|a| a.starts_with("--check="))
+    {
+        match execute(repo[8..].into(), 0, String::new()) {
+            Ok(Some(run)) => {
+                println!("{}\n{}", run.sha, run.log);
+                if !run.passed {
+                    std::process::exit(1)
+                }
+            }
+            _ => {
+                eprintln!("Could not run check");
+                std::process::exit(2)
+            }
+        }
+        return;
+    }
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![account, login, check])
+        .run(tauri::generate_context!())
+        .expect("desktop runtime");
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paths() {
+        assert!(valid("octo/demo-app"));
+        for s in ["../repo", "a/b/c", "a/b?ref", "a/", "/a", "a/.."] {
+            assert!(!valid(s))
+        }
+    }
+    #[test]
+    fn limits_and_failure() {
+        let isolated =
+            r#"test ! -e /home && test -z "$GH_TOKEN" && test ! -e /etc/passwd && echo isolated"#;
+        for (script, ok) in [(isolated, true), ("exit 7", false)] {
+            let d = tempfile::tempdir().unwrap();
+            let a = d.path().join("input.tgz");
+            std::fs::write(d.path().join("priism-actions.sh"), script).unwrap();
+            assert!(Command::new("tar")
+                .arg("czf")
+                .arg(&a)
+                .arg("-C")
+                .arg(d.path())
+                .args(["./priism-actions.sh"])
+                .status()
+                .unwrap()
+                .success());
+            let (success, log) = sandbox(&a, 0).unwrap();
+            assert_eq!(success, ok, "{log}");
+            assert!(log.contains("priism-actions.sh"), "{log}");
+            if ok {
+                assert!(log.contains("isolated"))
+            }
+        }
+    }
+
+    #[test]
+    fn project_check() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("input.tgz");
+        assert!(Command::new("tar")
+            .arg("czf")
+            .arg(&a)
+            .arg("-C")
+            .arg("..")
+            .args([
+                "./src",
+                "./src-tauri/src",
+                "./package.json",
+                "./priism-actions.sh"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let (ok, log) = sandbox(&a, 1).unwrap();
+        assert!(ok && log.contains("Desktop sources"), "{log}");
+    }
+}
