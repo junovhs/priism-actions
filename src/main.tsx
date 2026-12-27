@@ -36,6 +36,7 @@ type Status = {
   board: {
     items: Record<string, Item>;
     history: Run[];
+    excluded?: Record<string, string>;
     last: number;
     error: string;
     next: number;
@@ -153,6 +154,9 @@ function App() {
   );
   const shown = all.filter((i) =>
     i.repo.name.toLowerCase().includes(filter.toLowerCase()),
+  );
+  const excluded = Object.entries(b?.excluded ?? {}).filter(([name]) =>
+    name.toLowerCase().includes(filter.toLowerCase()),
   );
   const jobs = all.filter((i) => i.queued).length;
   const active = online && b?.active;
@@ -382,7 +386,17 @@ function App() {
                   )}
                 </div>
               ))}
-              {!shown.length && <p className="help">No matching repository.</p>}
+              {excluded.map(([name, reason]) => (
+                <div key={name} className="row">
+                  <div>
+                    <b>{name}</b>
+                    <small>Excluded · {reason}</small>
+                  </div>
+                </div>
+              ))}
+              {!shown.length && !excluded.length && (
+                <p className="help">No matching repository visible to this account.</p>
+              )}
             </div>
           )}
           {approval && (

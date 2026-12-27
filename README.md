@@ -16,7 +16,7 @@ If GitHub CLI needs an unlocked desktop keyring, discovery may have to wait unti
 
 ## What runs
 
-- Every minute while idle, one GitHub GraphQL query per 100 projects reads default-branch commit IDs. Only repositories with admin access are included. Empty repositories, archives and forks are skipped. Organization policies and GitHub CLI permissions can restrict the visible list.
+- Every minute while idle, one GitHub GraphQL query per 100 projects reads default-branch commit IDs. Search the repository list to see why a visible project was excluded (archived, fork, no default branch or missing admin access). GitHub permissions can hide repositories entirely. A complete empty scan clears the queue. An incomplete scan pauses dispatch until discovery succeeds.
 - A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. A long job delays the next scan. Busy or sleeping computers can miss intermediate revisions.
 - Public projects get built-in source checks by default. These check that files exist, run Bash syntax checks on .sh files and parse strict JSON files. A pass says nothing about application behavior. Files that use nonstandard JSON extensions such as comments may fail.
 - For trusted private projects, automatic scripts can be enabled or disabled for the entire scope. A root-level `priism-actions.sh` runs through `/bin/sh -e` instead of the built-in checks. A manual Linux run authorizes the selected commit's script even in a public repository. Review it first.
@@ -83,5 +83,7 @@ npm run tauri -- build --bundles deb
 ```
 
 Install the package from `src-tauri/target/release/bundle/deb/`. Use `npm run tauri -- dev` for development. Enabling the service uses the path of the executable that started it. Pause a development service before replacing or cleaning its binary.
+
+To compare discovery with GitHub's REST inventory, sign in with GitHub CLI and run `cargo test --manifest-path src-tauri/Cargo.toml compare_inventory -- --ignored --nocapture`. This read-only test uses your personal account by default. Set `PRIISM_TEST_ORG` to a test organization login to check that organization instead. It prints counts and compares eligible IDs and excluded names.
 
 The design and build setup adapt [KeyHandoff](https://github.com/junovhs/keyhandoff). See [NOTICE](NOTICE) and the [Apache 2.0 license](LICENSE).

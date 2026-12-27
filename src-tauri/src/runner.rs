@@ -78,12 +78,19 @@ struct Board {
     scope: String,
     items: BTreeMap<String, Item>,
     history: Vec<Record>,
+    #[serde(default)]
+    excluded: BTreeMap<String, String>,
     last: u64,
     error: String,
     active: String,
     next: u64,
 }
 impl Board {
+    fn apply_scan(&mut self, scan: discovery::Scan, time: u64) {
+        self.excluded = scan.excluded;
+        self.reconcile(scan.projects, time);
+    }
+
     fn reconcile(&mut self, projects: Vec<Repo>, time: u64) {
         let first = self.last == 0;
         let mut old = std::mem::take(&mut self.items);
@@ -92,8 +99,8 @@ impl Board {
             if first {
                 item.done = repo.sha.clone()
             }
-            if item.repo.sha != repo.sha {
-                // Manual approvals belong to the selected revision only.
+            if item.repo.sha != repo.sha || item.repo.private != repo.private {
+                // A revision approval cannot survive a visibility change.
                 item.manual.clear();
                 item.attempt = 0;
                 item.retry = 0;
@@ -154,89 +161,10 @@ impl Board {
         self.history.truncate(12);
     }
 }
-fn discover(scope: &str) -> Result<(String, Vec<Repo>)> {
-    let owner = scope.split('/').next().unwrap_or_default();
-    if !valid(&format!("{owner}/x")) || (scope.contains('/') && !valid(scope)) {
-        return Err("Enter a GitHub owner or owner/repository.".into());
-    }
-    let mut cursor = String::new();
-    let mut projects = vec![];
-    let mut identity = String::new();
-    loop {
-        let mut cmd = Command::new("timeout");
-        cmd.args([
-            "45",
-            "gh",
-            "api",
-            "--hostname",
-            "github.com",
-            "graphql",
-            "-f",
-            &format!("query={}", include_str!("discover.graphql")),
-            "-f",
-            &format!("owner={owner}"),
-        ]);
-        if !cursor.is_empty() {
-            cmd.args(["-f", &format!("cursor={cursor}")]);
-        }
-        let out = cmd.output().map_err(err)?;
-        if !out.status.success() {
-            return Err(
-                "Cannot list repositories. Check GitHub access, owner and connection.".into(),
-            );
-        }
-        let doc: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-        let viewer = doc["data"]["viewer"]["login"]
-            .as_str()
-            .ok_or("Sign in again")?;
-        let account = &doc["data"]["repositoryOwner"];
-        if !viewer.eq_ignore_ascii_case(owner) && account["viewerIsAMember"] != true {
-            return Err("Choose your own account or an organization you belong to.".into());
-        }
-        let key = format!(
-            "{viewer}/{}",
-            account["id"].as_str().ok_or("Unknown owner")?
-        );
-        if !identity.is_empty() && identity != key {
-            return Err("Account changed during discovery.".into());
-        }
-        identity = key;
-        let page = &account["repositories"];
-        for n in page["nodes"]
-            .as_array()
-            .ok_or("Incomplete repository list")?
-        {
-            let Some(sha) = n["defaultBranchRef"]["target"]["oid"].as_str() else {
-                continue;
-            };
-            let name = n["nameWithOwner"].as_str().ok_or("Invalid repository")?;
-            if n["viewerPermission"] != "ADMIN"
-                || !valid(name)
-                || !name.split('/').next().unwrap().eq_ignore_ascii_case(owner)
-                || (scope.contains('/') && !scope.eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
-            projects.push(Repo {
-                id: n["id"].as_str().ok_or("Missing repository ID")?.into(),
-                name: name.into(),
-                sha: sha.into(),
-                private: n["isPrivate"] == true,
-            });
-        }
-        if page["pageInfo"]["hasNextPage"] != true {
-            break;
-        }
-        cursor = page["pageInfo"]["endCursor"]
-            .as_str()
-            .ok_or("Missing GitHub page")?
-            .to_owned();
-    }
-    if projects.is_empty() {
-        return Err("No active, non-fork repositories with admin access found.".into());
-    }
-    Ok((identity, projects))
-}
+#[path = "discovery.rs"]
+mod discovery;
+use discovery::discover;
+
 fn ctl(args: &[&str]) -> Result<()> {
     let result = Command::new("systemctl")
         .arg("--user")
@@ -257,10 +185,18 @@ fn enable(scope: String, level: usize, scripts: bool) -> Result<()> {
         return Err("Invalid budget".into());
     }
     init()?;
-    let (identity, projects) = discover(&scope)?;
+    let scan = discover(&scope)?;
+    if scope.contains('/') && scan.projects.is_empty() {
+        return Err(scan
+            .excluded
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "Repository not found or inaccessible.".into()));
+    }
     let config = Config {
         scope,
-        identity,
+        identity: scan.identity.clone(),
         level,
         scripts,
     };
@@ -301,7 +237,7 @@ fn enable(scope: String, level: usize, scripts: bool) -> Result<()> {
             );
         }
     }
-    board.reconcile(projects, now());
+    board.apply_scan(scan, now());
     board.active.clear();
     save("board.json", &board)?;
     save("config.json", &config)?;
@@ -396,8 +332,8 @@ fn worker() -> Result<()> {
         }
         if now() >= b.next {
             match discover(&c.scope) {
-                Ok((identity, repos)) if identity == c.identity => {
-                    b.reconcile(repos, now());
+                Ok(scan) if scan.identity == c.identity => {
+                    b.apply_scan(scan, now());
                     failures = 0;
                     b.next = now() + 60
                 }
