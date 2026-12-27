@@ -8,7 +8,7 @@ Use one Linux computer to check the default branches of all the GitHub projects 
 
 1. Install the amd64 Debian package, or build from source below. Open **Priism Actions**. The app uses the active github.com account in GitHub CLI. If needed, click **Sign in with GitHub**, finish the terminal and browser flow, then click **Refresh account**.
 2. Your username appears automatically. Enter an organization you belong to instead, or type `owner/repository` to watch just one project. Priism watches one scope at a time.
-3. Pick a Linux limit. One CPU equivalent and 1 GiB of memory is the starting point. Only allow private scripts if you trust everyone who can change those default branches.
+3. Pick a Linux limit. One CPU equivalent and 1 GiB of memory is the starting point. Choose automatic checks. The default runs built-in source checks only.
 4. Click **Go online**. The first scan records the current commits. It does not download every project. Use the repository search to run an immediate check. Expand any result to see its output.
 5. Close the window. The service stays online and starts with the user session. **Pause & edit** stops the service and disables automatic startup. To migrate to an organization, pause, replace the username with the organization name and go online again. Switching scope replaces the local watch list and history.
 
@@ -18,8 +18,8 @@ If GitHub CLI needs an unlocked desktop keyring, discovery may have to wait unti
 
 - About once a minute, including during jobs, one GitHub GraphQL query per 100 projects reads default-branch commit IDs. Search the repository list to see why a visible project was excluded (archived, fork, no default branch or missing admin access). GitHub permissions can hide repositories entirely. A complete empty scan clears the queue. An incomplete scan pauses dispatch until discovery succeeds.
 - A newly discovered repository or changed commit enters the queue. If several commits arrive, the latest observed revision wins. One job runs at a time. The worker keeps scanning during a job and saves newer revisions separately. The dashboard flags scans more than two minutes old. Busy or sleeping computers can miss intermediate revisions.
-- Public projects get built-in source checks by default. These check that files exist, run Bash syntax checks on .sh files and parse strict JSON files. A pass says nothing about application behavior. Files that use nonstandard JSON extensions such as comments may fail.
-- For trusted private projects, automatic scripts can be enabled or disabled for the entire scope. A root-level `priism-actions.sh` runs through `/bin/sh -e` instead of the built-in checks. A manual Linux run authorizes the selected commit's script even in a public repository. Review it first. Manual queue requests trigger a fresh GitHub scan. Unused approval expires after 15 minutes or when the worker restarts. A changed revision or visibility invalidates approval.
+- All projects get built-in source checks by default. These check that files exist, run Bash syntax checks on .sh files and parse strict JSON files. A pass says nothing about application behavior. Files that use nonstandard JSON extensions such as comments may fail.
+- Trusted repositories enables automatic scripts for selected GitHub repository IDs. Changes to visibility or loss of access revoke individual grants. Trusted owner covers all eligible repositories, including public and future ones. Choose it only if you trust everyone who can update those default branches. After upgrading from the private-scripts checkbox, select a trust mode again. Older settings default to built-in checks. A root-level `priism-actions.sh` runs through `/bin/sh -e` instead of the built-in checks. A manual Linux run authorizes the selected commit's script even in a public repository. Review it first. Manual queue requests trigger a fresh GitHub scan. Unused approval expires after 15 minutes or when the worker restarts. A changed revision or visibility invalidates approval.
 - Recent checks shows what each result covers. For a Linux script that only runs tests, put `# priism-stage: tests` on the first line of `priism-actions.sh`. The dashboard uses its exit status as the test result. A failure shows build and deployment as blocked. Use this label only for test-only scripts. Other scripts and Windows adapters report their overall exit status, with individual stages marked unknown. Older results also show unknown stages.
 
 The Linux shell can use tools under /usr. No dependency downloads, persistent caches or home-directory tools are available in a job. The source is a GitHub archive pinned to one commit, without Git history. The following example works with standard-library Python tests.
@@ -59,8 +59,12 @@ Linux jobs run inside Bubblewrap with private network and process namespaces, a 
 ## Terminal commands
 
 ```sh
-# Start watching all eligible projects with the smallest budget and private scripts enabled
+# Start with built-in checks only
 priism-actions --enable OWNER
+# Or allow automatic scripts in selected projects
+priism-actions --enable OWNER --trust-repos OWNER/ONE OWNER/TWO
+# Or trust all eligible repositories, including public and future ones
+priism-actions --enable OWNER --trust-owner
 # Queue a trusted revision from the most recent scan
 priism-actions --queue OWNER/REPOSITORY linux
 priism-actions --queue OWNER/REPOSITORY windows

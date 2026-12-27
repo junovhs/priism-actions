@@ -2,7 +2,7 @@ use super::*;
 use std::thread::{self, JoinHandle};
 
 fn execute_item(item: Item, config: Config) -> Result<Run> {
-    let script = item.manual == "linux" || (config.scripts && item.repo.private);
+    let script = item.manual == "linux" || config.trust.allows(&item.repo);
     let guest = (item.manual == "windows").then(windows);
     run_at(&item.repo.name, &item.repo.sha, config.level, script, guest)
 }
@@ -11,7 +11,7 @@ pub(super) fn run() -> Result<()> {
     let lock = fs::File::create(root().join("worker.lock")).map_err(err)?;
     lock.try_lock()
         .map_err(|e| format!("Cannot acquire worker lock: {e}"))?;
-    let c: Config = load("config.json")?;
+    let mut c: Config = load("config.json")?;
     let mut b = read_board(&c)?;
     b.recover(now());
     // A new session invalidates request files left by an earlier worker.
@@ -64,6 +64,11 @@ pub(super) fn run() -> Result<()> {
         if now() >= b.next {
             match discover(&c.scope) {
                 Ok(scan) if scan.identity == c.identity => {
+                    if c.trust.revoke_missing(&scan) {
+                        save("config.json", &c)?;
+                        b.approval_notice =
+                            "Repository access changed. Review trusted repositories.".into();
+                    }
                     b.apply_scan(scan, now());
                     failures = 0;
                     b.next = now() + 60

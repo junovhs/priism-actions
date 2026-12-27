@@ -282,6 +282,7 @@ fn main() {
             account,
             login,
             runner::status,
+            runner::preview,
             runner::control
         ])
         .run(tauri::generate_context!())

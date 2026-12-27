@@ -42,7 +42,8 @@ fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> Result<T> {
 pub struct Config {
     pub scope: String,
     pub level: usize,
-    pub scripts: bool,
+    #[serde(default)]
+    pub trust: Trust,
     identity: String,
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
@@ -286,6 +287,19 @@ impl Board {
 #[path = "discovery.rs"]
 mod discovery;
 use discovery::discover;
+#[path = "trust.rs"]
+mod trust;
+pub use trust::Trust;
+
+#[tauri::command]
+pub async fn preview(scope: String) -> Result<Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let scan = discover(&scope)?;
+        Ok(serde_json::json!({"identity": scan.identity, "projects": scan.projects}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 fn ctl(args: &[&str]) -> Result<()> {
     let result = Command::new("systemctl")
@@ -302,7 +316,7 @@ fn init() -> Result<()> {
     fs::create_dir_all(root()).map_err(err)?;
     fs::set_permissions(root(), fs::Permissions::from_mode(0o700)).map_err(err)
 }
-fn enable(scope: String, level: usize, scripts: bool) -> Result<()> {
+fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result<()> {
     if level > 2 {
         return Err("Invalid budget".into());
     }
@@ -316,11 +330,12 @@ fn enable(scope: String, level: usize, scripts: bool) -> Result<()> {
             .cloned()
             .unwrap_or_else(|| "Repository not found or inaccessible.".into()));
     }
+    trust.validate(&scope, &identity, &scan)?;
     let config = Config {
         scope,
         identity: scan.identity.clone(),
         level,
-        scripts,
+        trust,
     };
     let exe = std::env::current_exe().map_err(err)?;
     let path = exe.to_str().ok_or("Invalid install path")?;
@@ -414,19 +429,55 @@ pub async fn status() -> Result<Value> {
     }))
 }
 #[tauri::command]
-pub async fn control(action: String, scope: String, level: usize, scripts: bool) -> Result<()> {
+pub async fn control(
+    action: String,
+    scope: String,
+    level: usize,
+    trust: Trust,
+    identity: String,
+) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
-        "start" => enable(scope, level, scripts),
+        "start" => enable(scope, level, trust, identity),
         "stop" => ctl(&["disable", "--now", UNIT]),
         p => request(&scope, p),
     })
     .await
     .map_err(|e| e.to_string())?
 }
+fn enable_cli(args: &[String]) -> Result<()> {
+    let scope = args
+        .first()
+        .ok_or("Specify an owner or owner/repository.")?
+        .clone();
+    if args.len() == 1 {
+        return enable(scope, 0, Trust::Safe, String::new());
+    }
+    let scan = discover(&scope)?;
+    let trust = match args[1].as_str() {
+        "--trust-owner" if args.len() == 2 => Trust::Owner,
+        "--trust-repos" if args.len() > 2 => {
+            let mut repositories = BTreeMap::new();
+            for name in &args[2..] {
+                let repo = scan
+                    .projects
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("Repository unavailable: {name}"))?;
+                repositories.insert(repo.id.clone(), repo.private);
+            }
+            Trust::Selected { repositories }
+        }
+        _ => {
+            return Err("Use --enable OWNER [--trust-owner | --trust-repos OWNER/REPO ...]".into())
+        }
+    };
+    enable(scope, 0, trust, scan.identity)
+}
+
 pub fn cli(args: &[String]) -> Option<Result<()>> {
     match args.first()?.as_str() {
         "--worker" => Some(worker::run()),
-        "--enable" => Some(enable(args.get(1).cloned().unwrap_or_default(), 0, true)),
+        "--enable" => Some(enable_cli(&args[1..])),
         "--pause" => Some(ctl(&["disable", "--now", UNIT])),
         "--queue" => Some((|| {
             let b: Board = load("board.json")?;

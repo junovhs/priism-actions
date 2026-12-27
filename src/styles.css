@@ -111,3 +111,10 @@ summary::-webkit-details-marker{display:none}
 .output {display:grid;gap:12px}
 .btn.secondary:disabled {opacity:.5}
 @media(max-width:620px){.strip{grid-template-columns:1fr 1fr}}
+
+.trust {border:0;padding:0;margin:0;min-width:0}
+.trust legend {font-weight:550;padding:0}
+.allow {cursor:pointer;overflow-wrap:anywhere}
+.allow input {flex-shrink:0}
+.allow input:focus-visible {outline:2px solid currentColor!important;outline-offset:3px}
+.search small {white-space:nowrap}

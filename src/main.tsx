@@ -19,6 +19,10 @@ import { Presence } from "./Presence";
 import "./styles.css";
 
 type Repo = { name: string; id: string; sha: string; private: boolean };
+type Trust =
+  | { mode: "safe" | "owner" }
+  | { mode: "selected"; repositories: Record<string, boolean> };
+type Preview = { identity: string; projects: Repo[] };
 type Item = { repo: Repo; queued: number; retry: number };
 type Run = {
   name: string;
@@ -30,7 +34,7 @@ type Run = {
   platform: string;
 };
 type Status = {
-  config: { scope: string; level: number; scripts: boolean };
+  config: { scope: string; level: number; trust: Trust; identity: string };
   online: boolean;
   queued: number;
   windows: boolean;
@@ -76,7 +80,9 @@ function App() {
     [who, user] = useState(""),
     [scope, edit] = useState(""),
     [level, select] = useState(0),
-    [scripts, allow] = useState(true);
+    [trust, setTrust] = useState<Trust>({ mode: "safe" }),
+    [preview, setPreview] = useState<Preview>(),
+    [repoSearch, setRepoSearch] = useState("");
   const [error, fail] = useState(""),
     [busy, work] = useState(""),
     [filter, search] = useState(""),
@@ -104,7 +110,11 @@ function App() {
         loaded.current = true;
         edit(s.config.scope || login.current);
         select(s.config.level);
-        allow(!s.config.scope || s.config.scripts);
+        setTrust(s.config.trust);
+        setPreview({
+          identity: s.config.identity,
+          projects: Object.values(s.board.items).map((item) => item.repo),
+        });
       }
     } catch (e) {
       fail(String(e));
@@ -123,6 +133,22 @@ function App() {
       clearInterval(id);
     };
   }, []);
+  async function chooseTrust(mode: Trust["mode"]) {
+    setRepoSearch("");
+    setTrust({ mode: "safe" });
+    fail("");
+    if (mode === "safe") return;
+    work("preview");
+    try {
+      const list = await invoke<Preview>("preview", { scope: scope.trim() });
+      setPreview(list);
+      setTrust(mode === "selected" ? { mode, repositories: {} } : { mode });
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      work("");
+    }
+  }
   async function control(action: string, target = scope) {
     work(action);
     fail("");
@@ -131,7 +157,10 @@ function App() {
     expand(false);
     search("");
     try {
-      await invoke("control", { action, scope: target.trim(), level, scripts });
+      await invoke("control", {
+        action, scope: target.trim(), level, trust,
+        identity: preview?.identity ?? "",
+      });
       await refresh();
       if (["linux", "windows"].includes(action))
         say("Requested. The worker will check GitHub before running.");
@@ -253,9 +282,11 @@ function App() {
             </button>
           </div>
           <p className="help">
-            {scripts
-              ? "Private repos can run Linux scripts. Public repos use built-in checks."
-              : "All automatic jobs use built-in checks."}{" "}
+            {trust.mode === "owner"
+              ? "All eligible repositories can run scripts, including new ones."
+              : trust.mode === "selected"
+                ? `Automatic scripts enabled for ${Object.keys(trust.repositories).length} selected repositories.`
+                : "All automatic jobs use built-in checks."}{" "}
             {active ? "Pause after the job finishes." : ""}
           </p>
         </section>
@@ -271,7 +302,11 @@ function App() {
                 placeholder="owner or owner/repository"
                 value={scope}
                 disabled={!!busy}
-                onChange={(e) => edit(e.target.value)}
+                onChange={(e) => {
+                  edit(e.target.value);
+                  setTrust({ mode: "safe" });
+                  setPreview(undefined);
+                }}
               />
             </div>
             <p className="help">
@@ -297,23 +332,68 @@ function App() {
                 </button>
               ))}
             </div>
-            <label className="allow">
-              <input
-                type="checkbox"
-                checked={scripts}
-                disabled={!!busy}
-                onChange={(e) => allow(e.target.checked)}
-              />
-              Allow private repos to run priism-actions.sh automatically
-            </label>
+          </section>
+          <section>
+            <fieldset className="trust">
+              <legend>Automatic checks</legend>
+              {(["safe", "selected", "owner"] as const).map((mode) => (
+                <label key={mode} className="allow">
+                  <input
+                    type="radio"
+                    name="trust"
+                    checked={trust.mode === mode}
+                    disabled={!!busy || !scope.trim() || (mode === "owner" && scope.includes("/"))}
+                    onChange={() => void chooseTrust(mode)}
+                  />
+                  {mode === "safe" ? "Built-in checks only" :
+                    mode === "selected" ? "Trusted repositories" : "Trusted owner"}
+                </label>
+              ))}
+            </fieldset>
             <p className="help">
-              Enable only for trusted maintainers. Public repos get built-in
-              checks. Windows always requires approval.
+              {busy === "preview" ? "Finding repositories…" :
+                trust.mode === "safe" ? "Check source files automatically. Run project scripts only when you approve a revision." :
+                trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run priism-actions.sh, including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
+                "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
             </p>
+            {trust.mode === "selected" && preview && (
+              <>
+                <div className="search">
+                  <Search size={17} />
+                  <input
+                    aria-label="Filter trusted repositories"
+                    placeholder="Find a repository"
+                    value={repoSearch}
+                    onChange={(e) => setRepoSearch(e.target.value)}
+                  />
+                  <small>{Object.keys(trust.repositories).length} selected</small>
+                </div>
+                <div className="repos">
+                  {preview.projects.filter((r) => r.name.toLowerCase().includes(repoSearch.toLowerCase())).map((r) => (
+                    <label key={r.id} className="allow">
+                      <input
+                        type="checkbox"
+                        disabled={!!busy}
+                        checked={Object.hasOwnProperty.call(trust.repositories, r.id)}
+                        onChange={(e) => {
+                          const repositories = { ...trust.repositories };
+                          if (e.target.checked) repositories[r.id] = r.private;
+                          else delete repositories[r.id];
+                          setTrust({ mode: "selected", repositories });
+                        }}
+                      />
+                      {r.name} · {r.private ? "Private" : "Public"}
+                    </label>
+                  ))}
+                  {!preview.projects.length && <p>No eligible repositories.</p>}
+                </div>
+              </>
+            )}
           </section>
           <button
             className="btn primary"
-            disabled={!state || !!busy || !isUser || !scope.trim()}
+            disabled={!state || !!busy || !isUser || !scope.trim() ||
+              (trust.mode === "selected" && !Object.keys(trust.repositories).length)}
             onClick={() => control("start")}
           >
             <Play size={16} />
