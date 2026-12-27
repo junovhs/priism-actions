@@ -14,6 +14,14 @@ pub(super) fn run() -> Result<()> {
     let c: Config = load("config.json")?;
     let mut b = read_board(&c)?;
     b.recover(now());
+    // A new session invalidates request files left by an earlier worker.
+    let marker = tempfile::NamedTempFile::new_in(root()).map_err(err)?;
+    b.session = marker
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     save("board.json", &b)?;
     let mut failures = 0u32;
     let mut job: Option<JoinHandle<Result<Run>>> = None;
@@ -34,20 +42,16 @@ pub(super) fn run() -> Result<()> {
             if !file.starts_with("request-") {
                 continue;
             }
-            let (id, p, sha): (String, String, String) = load(&file)?;
-            if p != "refresh" && b.running.as_ref().is_some_and(|job| job.repo.id == id) {
-                continue;
-            }
-            if p == "refresh" {
-                b.next = 0
-            } else if let Some(i) = b.items.get_mut(&id).filter(|i| i.repo.sha == sha) {
-                if !i.manual.is_empty() && i.manual != p {
-                    continue;
+            if file == "request-all-refresh" {
+                b.next = 0;
+            } else {
+                let bytes = fs::read(f.path()).map_err(err)?;
+                let approval = serde_json::from_slice::<Request>(&bytes)
+                    .map_err(|_| "Outdated request. Review the revision again.".to_string())
+                    .and_then(|request| b.approve(request, now()));
+                if let Err(message) = approval {
+                    b.approval_notice = message;
                 }
-                i.manual = p;
-                i.retry = 0;
-                i.queued = now();
-                i.attempt = 0;
             }
             requests.push(f.path());
         }
@@ -72,6 +76,9 @@ pub(super) fn run() -> Result<()> {
                     b.next = now() + 15 * 2u64.pow(failures)
                 }
             }
+            save("board.json", &b)?;
+        }
+        if b.expire_approvals(now()) {
             save("board.json", &b)?;
         }
         if failures == 0 {

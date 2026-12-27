@@ -60,6 +60,8 @@ struct Item {
     retry: u64,
     attempt: u32,
     manual: String,
+    #[serde(default)]
+    approved_at: u64,
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Record {
@@ -76,6 +78,10 @@ struct Record {
 struct Board {
     identity: String,
     scope: String,
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    approval_notice: String,
     items: BTreeMap<String, Item>,
     history: Vec<Record>,
     #[serde(default)]
@@ -87,7 +93,77 @@ struct Board {
     running: Option<Item>,
     next: u64,
 }
+const APPROVAL_LIFETIME: u64 = 15 * 60;
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    session: String,
+    repo: Repo,
+    platform: String,
+    approved_at: u64,
+}
+
+fn current_approval(approved_at: u64, time: u64) -> bool {
+    approved_at != 0 && time >= approved_at && time - approved_at < APPROVAL_LIFETIME
+}
+
 impl Board {
+    fn approve(&mut self, request: Request, time: u64) -> Result<()> {
+        if self.session.is_empty()
+            || self.session != request.session
+            || !current_approval(request.approved_at, time)
+            || !matches!(request.platform.as_str(), "linux" | "windows")
+        {
+            return Err("Approval expired. Review the revision again.".into());
+        }
+        let item = self
+            .items
+            .get_mut(&request.repo.id)
+            .filter(|item| {
+                item.repo.sha == request.repo.sha
+                    && item.repo.name == request.repo.name
+                    && item.repo.private == request.repo.private
+            })
+            .ok_or("Repository changed. Review the revision again.")?;
+        if item.queued != 0 {
+            return Err("This project already has a queued job.".into());
+        }
+        item.manual = request.platform;
+        item.approved_at = request.approved_at;
+        item.retry = 0;
+        item.attempt = 0;
+        item.queued = time;
+        self.approval_notice.clear();
+        self.next = 0;
+        Ok(())
+    }
+
+    fn expire_approvals(&mut self, time: u64) -> bool {
+        let mut expired = false;
+        for item in self.items.values_mut() {
+            if item.manual.is_empty() || current_approval(item.approved_at, time) {
+                continue;
+            }
+            if self
+                .running
+                .as_ref()
+                .is_some_and(|job| job.repo.id == item.repo.id)
+            {
+                continue;
+            }
+            item.manual.clear();
+            item.queued = 0;
+            item.retry = 0;
+            item.attempt = 0;
+            self.approval_notice = format!(
+                "Approval expired for {}. Review the revision again.",
+                item.repo.name
+            );
+            expired = true;
+        }
+        expired
+    }
+
     fn apply_scan(&mut self, scan: discovery::Scan, time: u64) {
         self.excluded = scan.excluded;
         self.reconcile(scan.projects, time);
@@ -140,6 +216,11 @@ impl Board {
             );
         }
         self.active.clear();
+        self.session.clear();
+        for item in self.items.values_mut() {
+            item.approved_at = 0;
+        }
+        self.expire_approvals(time);
         self.next = 0;
     }
 
@@ -286,26 +367,28 @@ fn request(id: &str, platform: &str) -> Result<()> {
     if platform == "windows" && !windows().is_file() {
         return Err("Windows adapter missing".into());
     }
-    let (id, expected) = id.split_once(':').unwrap_or((id, ""));
-    let mut sha = String::new();
-    if platform != "refresh" {
-        let b: Board = load("board.json")?;
-        let item = b.items.get(id).ok_or("Refresh your repository list.")?;
-        sha = item.repo.sha.clone();
-        if !expected.is_empty() && expected != sha {
-            return Err("Commit changed. Review the new revision.".into());
-        }
-    }
     if ctl(&["is-active", "--quiet", UNIT]).is_err() {
         return Err("Go online first.".into());
     }
-    save(
-        &format!(
-            "request-{}-{platform}",
-            if platform == "refresh" { "all" } else { id }
-        ),
-        &(id, platform, sha),
-    )
+    if platform == "refresh" {
+        return save("request-all-refresh", &());
+    }
+    let (id, expected) = id.split_once(':').ok_or("Select a revision first.")?;
+    let board: Board = load("board.json")?;
+    let item = board.items.get(id).ok_or("Refresh your repository list.")?;
+    if expected != item.repo.sha {
+        return Err("Commit changed. Review the new revision.".into());
+    }
+    let request = Request {
+        session: board.session.clone(),
+        repo: item.repo.clone(),
+        platform: platform.into(),
+        approved_at: now(),
+    };
+    if board.session.is_empty() || item.queued != 0 {
+        return Err("Wait for the worker to be ready and the project queue to clear.".into());
+    }
+    save(&format!("request-{id}-{platform}"), &request)
 }
 #[path = "worker.rs"]
 mod worker;
@@ -353,7 +436,7 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
                 .find(|i| Some(&i.repo.name) == args.get(1))
                 .ok_or("Unknown project")?;
             request(
-                &item.repo.id,
+                &format!("{}:{}", item.repo.id, item.repo.sha),
                 args.get(2).map(String::as_str).unwrap_or("linux"),
             )
         })()),
@@ -454,6 +537,58 @@ mod tests {
         b.reconcile(vec![repo("b", "2")], 22);
         assert_eq!(b.ready(22).unwrap().attempt, 0)
     }
+    #[test]
+    fn manual_approval_is_bound_to_session_revision_and_visibility() {
+        let mut board = Board {
+            session: "current".into(),
+            ..Board::default()
+        };
+        board.reconcile(vec![repo("a", "1")], 1);
+        let request = || Request {
+            session: "current".into(),
+            repo: repo("a", "1"),
+            platform: "linux".into(),
+            approved_at: 5,
+        };
+        let mut changed = request();
+        changed.repo.private = false;
+        assert!(board.approve(changed, 6).is_err());
+        let mut moved = request();
+        moved.repo.name = "other/a".into();
+        assert!(board.approve(moved, 6).is_err());
+        let mut stale = request();
+        stale.repo.sha = "2".into();
+        assert!(board.approve(stale, 6).is_err());
+        assert!(board.approve(request(), 4).is_err());
+        assert!(board.approve(request(), 905).is_err());
+        board.approve(request(), 6).unwrap();
+        assert!(board.approve(request(), 7).is_err());
+        assert!(!board.expire_approvals(904));
+        assert!(board.expire_approvals(905));
+        assert!(board.ready(905).is_none());
+        board
+            .approve(
+                Request {
+                    approved_at: 906,
+                    ..request()
+                },
+                906,
+            )
+            .unwrap();
+        board.recover(907);
+        assert!(board.ready(907).is_none());
+        board.session = "new".into();
+        assert!(board
+            .approve(
+                Request {
+                    approved_at: 906,
+                    ..request()
+                },
+                907
+            )
+            .is_err());
+    }
+
     #[test]
     fn trust_is_revision_specific() {
         let mut b = Board::default();

@@ -40,6 +40,7 @@ type Status = {
     excluded?: Record<string, string>;
     last: number;
     error: string;
+    approval_notice?: string;
     next: number;
     active: string;
   };
@@ -133,7 +134,7 @@ function App() {
       await invoke("control", { action, scope: target.trim(), level, scripts });
       await refresh();
       if (["linux", "windows"].includes(action))
-        say("Queued. Results will appear in Recent checks.");
+        say("Requested. The worker will check GitHub before running.");
       if (action === "refresh")
         say("Refresh requested. The last scan time will update shortly.");
     } catch (e) {
@@ -329,6 +330,9 @@ function App() {
           {error || b?.error}
         </div>
       )}
+      {online && b?.approval_notice && (
+        <div className="err" role="alert">{b.approval_notice}</div>
+      )}
       {notice && (
         <div className="lede" role="status">
           {notice}
@@ -413,6 +417,7 @@ function App() {
                   ? "Starts the Windows VM and runs priism-actions.cmd with network access. Only run trusted code. The VM has its own limits."
                   : "Runs priism-actions.sh if present. Only approve a commit you trust."}
               </p>
+              <p className="help">Unused approval expires in 15 minutes or when the worker restarts.</p>
               <div className="btn-row">
                 <button
                   className="btn primary small"
