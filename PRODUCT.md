@@ -55,6 +55,10 @@ The second pass gave more freedom to improve reliability, performance, ease of u
 
 ## What exists today
 
+**Launch targets agreed after v0.2.** Support Windows 11, Ubuntu, Pop!_OS and macOS on Apple Silicon as native desktop hosts. The Windows SSH guest remains a separate integration. Keep discovery, scheduling, trust decisions, recovery and result reporting in one Rust core with a shared Tauri interface. Use platform adapters for service registration, credentials, resource limits and isolation. If a host cannot enforce a required limit or permission, stop before running the job and explain why.
+
+For each target, record the exact OS build and architecture. Repeat the same portable job on a clean machine and verify success, failure, cancellation, restart, denied access and cleanup. Test installation, upgrade and removal on each platform. Keep support claims tied to the evidence in the readiness review. The project remains Apache-2.0. Monetization can wait.
+
 Version 0.2 is a Linux desktop prototype with a Rust worker, a Tauri interface and a systemd user service. The window can close independently. A command-line interface can also control it. The [worker](src-tauri/src/runner.rs), [discovery query](src-tauri/src/discover.graphql), [job launcher](src-tauri/src/main.rs), [Linux checks](src-tauri/src/job.sh) and [Windows adapter](adapters/windows-ssh) are the starting points for a code review.
 
 | What the app says or does | What that means today |
@@ -138,7 +142,7 @@ The previous session inspected the workflows and began preparing a local, offlin
 
 **How should trust work?** Private does not mean every contributor is trusted. Public does not mean a maintainer can never approve a particular revision. Define identities, allowed events, immutable revisions, approval expiry and permissions per stage. Keep release authority outside the process running project code. Treat output from jobs as untrusted data.
 
-**How portable should the machine be?** Start from a supported Linux host and an optional Windows guest. Decide which Linux distributions, host architectures and Windows setups can be supported and tested. Native macOS, other desktop hosts, dedicated GPU jobs and headless machines need explicit scope decisions. Do not advertise support based on a cross-platform UI library.
+**Which configurations have passed?** Track exact releases and architectures for the agreed desktop targets. Other hosts, dedicated GPU jobs and headless machines need explicit scope decisions.
 
 **What happens during the organization move?** A single selected owner works before and after a migration. During a gradual transfer, projects may be split across both. Decide whether to watch multiple owners or offer a migration mode. Preserve history by stable project ID where possible. Never carry approvals silently across a change in ownership or access.
 
