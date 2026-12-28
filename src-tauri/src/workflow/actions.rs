@@ -258,7 +258,16 @@ fn plan_setup_python(
                 }
             }
             "cache-dependency-path" => {
-                cache_dependency_path = Some(value.clone());
+                if validate_cache_dependency_path(
+                    value,
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "actions/setup-python",
+                    diagnostics,
+                ) {
+                    cache_dependency_path = Some(value.clone());
+                }
             }
             other => {
                 diagnostics.push(Diagnostic {
@@ -345,7 +354,16 @@ fn plan_setup_node(
                 }
             }
             "cache-dependency-path" => {
-                cache_dependency_path = Some(value.clone());
+                if validate_cache_dependency_path(
+                    value,
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "actions/setup-node",
+                    diagnostics,
+                ) {
+                    cache_dependency_path = Some(value.clone());
+                }
             }
             other => {
                 diagnostics.push(Diagnostic {
@@ -383,10 +401,201 @@ fn plan_setup_node(
     })
 }
 
+fn validate_cache_dependency_path(
+    value: &str,
+    input_path: &str,
+    job_id: &str,
+    step_index: usize,
+    action_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    if value.trim().is_empty() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: DiagnosticCode::InvalidValue,
+            path: input_path.to_string(),
+            job_id: Some(job_id.to_string()),
+            step_index: Some(step_index),
+            message: format!("cache-dependency-path for {action_name} cannot be empty."),
+        });
+        return false;
+    }
+
+    for line in value.lines() {
+        let entry = line.trim();
+        if entry.is_empty()
+            || entry.contains('\0')
+            || entry.contains('\\')
+            || entry.starts_with('/')
+            || entry.split('/').any(|seg| seg == "..")
+        {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::InvalidValue,
+                path: input_path.to_string(),
+                job_id: Some(job_id.to_string()),
+                step_index: Some(step_index),
+                message: format!(
+                    "Invalid or escaping cache-dependency-path entry '{entry}' for {action_name}."
+                ),
+            });
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_bool_strict(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_with(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn rejects_invalid_cache_dependency_paths() {
+        let invalid_cases = [
+            "",
+            "   ",
+            "/etc/passwd",
+            "../../etc/passwd",
+            "site/../../etc/passwd",
+            "site\\package-lock.json",
+            "site/package-lock.json\0",
+            "site/package-lock.json\n\nother/package-lock.json",
+            "site/package-lock.json\n../escape/package-lock.json",
+        ];
+
+        for bad in invalid_cases {
+            let mut py_diags = Vec::new();
+            let py_kind = plan_uses_step(
+                "actions/setup-python@v5",
+                &test_with(&[
+                    ("python-version", "3.12"),
+                    ("cache", "pip"),
+                    ("cache-dependency-path", bad),
+                ]),
+                "jobs.verify.steps[1]",
+                "verify",
+                1,
+                &mut py_diags,
+            );
+            assert!(
+                py_diags.iter().any(|d| {
+                    d.severity == Severity::Error
+                        && d.code == DiagnosticCode::InvalidValue
+                        && d.path == "jobs.verify.steps[1].with.cache-dependency-path"
+                }),
+                "setup-python should reject {bad:?}, got {py_diags:?}"
+            );
+            assert!(matches!(
+                py_kind,
+                StepKind::SetupPython(SetupPythonSpec {
+                    cache_dependency_path: None,
+                    ..
+                })
+            ));
+
+            let mut node_diags = Vec::new();
+            let node_kind = plan_uses_step(
+                "actions/setup-node@v4",
+                &test_with(&[
+                    ("node-version", "24"),
+                    ("cache", "npm"),
+                    ("cache-dependency-path", bad),
+                ]),
+                "jobs.site.steps[1]",
+                "site",
+                1,
+                &mut node_diags,
+            );
+            assert!(
+                node_diags.iter().any(|d| {
+                    d.severity == Severity::Error
+                        && d.code == DiagnosticCode::InvalidValue
+                        && d.path == "jobs.site.steps[1].with.cache-dependency-path"
+                }),
+                "setup-node should reject {bad:?}, got {node_diags:?}"
+            );
+            assert!(matches!(
+                node_kind,
+                StepKind::SetupNode(SetupNodeSpec {
+                    cache_dependency_path: None,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn accepts_valid_relative_and_glob_cache_dependency_paths() {
+        let valid_cases = [
+            "site/package-lock.json",
+            "**/package-lock.json",
+            "packages/a/requirements.txt\npackages/b/requirements.txt",
+            "requirements*.txt",
+        ];
+
+        for good in valid_cases {
+            let mut py_diags = Vec::new();
+            let py_kind = plan_uses_step(
+                "actions/setup-python@v5",
+                &test_with(&[
+                    ("python-version", "3.12"),
+                    ("cache", "pip"),
+                    ("cache-dependency-path", good),
+                ]),
+                "jobs.verify.steps[1]",
+                "verify",
+                1,
+                &mut py_diags,
+            );
+            assert!(
+                py_diags.is_empty(),
+                "setup-python should accept {good:?}, got {py_diags:?}"
+            );
+            match py_kind {
+                StepKind::SetupPython(spec) => {
+                    assert_eq!(spec.cache_dependency_path.as_deref(), Some(good));
+                }
+                other => panic!("expected SetupPython, got {other:?}"),
+            }
+
+            let mut node_diags = Vec::new();
+            let node_kind = plan_uses_step(
+                "actions/setup-node@v4",
+                &test_with(&[
+                    ("node-version", "24"),
+                    ("cache", "npm"),
+                    ("cache-dependency-path", good),
+                ]),
+                "jobs.site.steps[1]",
+                "site",
+                1,
+                &mut node_diags,
+            );
+            assert!(
+                node_diags.is_empty(),
+                "setup-node should accept {good:?}, got {node_diags:?}"
+            );
+            match node_kind {
+                StepKind::SetupNode(spec) => {
+                    assert_eq!(spec.cache_dependency_path.as_deref(), Some(good));
+                }
+                other => panic!("expected SetupNode, got {other:?}"),
+            }
+        }
     }
 }

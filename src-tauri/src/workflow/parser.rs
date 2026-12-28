@@ -885,7 +885,20 @@ fn parse_defaults(
                 "shell" => match scalar_to_string(rv) {
                     Some(s) => {
                         check_expression(&s, &field_path, job_id, None, diagnostics);
-                        out.shell = Some(s);
+                        if s == "bash" || s == "sh" {
+                            out.shell = Some(s);
+                        } else {
+                            push_error(
+                                diagnostics,
+                                DiagnosticCode::InvalidValue,
+                                &field_path,
+                                job_id,
+                                None,
+                                &format!(
+                                    "Unsupported shell '{s}'; only 'bash' and 'sh' are supported."
+                                ),
+                            );
+                        }
                     }
                     None => push_error(
                         diagnostics,
@@ -1521,20 +1534,17 @@ fn parse_step(
                 .clone()
                 .or_else(|| job_defaults.shell.clone())
                 .unwrap_or_else(|| "bash".to_string());
-            let shell_path = if explicit_shell.is_some() {
-                format!("{step_path}.shell")
-            } else {
-                format!("jobs.{job_id}.defaults.run.shell")
-            };
-            if shell != "bash" && shell != "sh" {
-                push_error(
-                    diagnostics,
-                    DiagnosticCode::InvalidValue,
-                    &shell_path,
-                    Some(job_id),
-                    Some(index),
-                    &format!("Unsupported shell '{shell}'; only 'bash' and 'sh' are supported."),
-                );
+            if let Some(ref s) = explicit_shell {
+                if s != "bash" && s != "sh" {
+                    push_error(
+                        diagnostics,
+                        DiagnosticCode::InvalidValue,
+                        &format!("{step_path}.shell"),
+                        Some(job_id),
+                        Some(index),
+                        &format!("Unsupported shell '{s}'; only 'bash' and 'sh' are supported."),
+                    );
+                }
             }
 
             let working_directory = match &explicit_wd {
@@ -2000,5 +2010,58 @@ jobs:
         assert!(actions::parse_action_ref("docker://alpine:3").is_none());
         assert!(actions::parse_action_ref("no-ref-here").is_none());
         assert!(actions::parse_action_ref("owner/repo@").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_workflow_defaults_shell_with_uses_only_job() {
+        let yaml = r#"
+on: push
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  checkout_only:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+"#;
+        let plan = parse_workflow_yaml(inline(), yaml);
+        assert!(!plan.launchable);
+        let shell_errors: Vec<_> = plan
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error && d.code == DiagnosticCode::InvalidValue)
+            .collect();
+        assert_eq!(shell_errors.len(), 1, "diagnostics: {:?}", plan.diagnostics);
+        assert_eq!(shell_errors[0].path, "defaults.run.shell");
+        assert_eq!(shell_errors[0].job_id, None);
+        assert_eq!(shell_errors[0].step_index, None);
+    }
+
+    #[test]
+    fn rejects_invalid_workflow_defaults_shell_without_duplicate_step_error() {
+        let yaml = r#"
+on: push
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo one
+      - run: echo two
+"#;
+        let plan = parse_workflow_yaml(inline(), yaml);
+        assert!(!plan.launchable);
+        let shell_errors: Vec<_> = plan
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error && d.code == DiagnosticCode::InvalidValue)
+            .collect();
+        assert_eq!(shell_errors.len(), 1, "diagnostics: {:?}", plan.diagnostics);
+        assert_eq!(shell_errors[0].path, "defaults.run.shell");
+        assert_eq!(shell_errors[0].job_id, None);
+        assert_eq!(shell_errors[0].step_index, None);
     }
 }

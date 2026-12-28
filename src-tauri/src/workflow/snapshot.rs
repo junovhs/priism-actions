@@ -158,7 +158,7 @@ fn read_git_blob(repo_path: &str, object_spec: &str) -> Result<Vec<u8>, String> 
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture git stdout.".to_owned())?;
-    let mut stderr = child
+    let stderr = child
         .stderr
         .take()
         .ok_or_else(|| "Failed to capture git stderr.".to_owned())?;
