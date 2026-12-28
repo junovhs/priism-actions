@@ -72,7 +72,7 @@ pub struct Config {
     pub trust: Trust,
     identity: String,
 }
-#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct Repo {
     id: String,
     name: String,
@@ -169,9 +169,7 @@ impl Board {
         let item = self
             .items
             .get_mut(&request.repo.id)
-            .filter(|i| {
-                i.repo.sha == request.repo.sha && i.queued != 0 && i.queued == request.approved_at
-            })
+            .filter(|i| i.repo == request.repo && i.queued != 0 && i.queued == request.approved_at)
             .ok_or("Queue entry changed. Refresh and try again.")?;
         let cancelled = item.clone();
         item.queued = 0;
@@ -202,11 +200,7 @@ impl Board {
         let item = self
             .items
             .get_mut(&request.repo.id)
-            .filter(|item| {
-                item.repo.sha == request.repo.sha
-                    && item.repo.name == request.repo.name
-                    && item.repo.private == request.repo.private
-            })
+            .filter(|item| item.repo == request.repo)
             .ok_or("Repository changed. Review the revision again.")?;
         if item.queued != 0 {
             return Err("This project already has a queued job.".into());
@@ -260,16 +254,18 @@ impl Board {
             if first {
                 item.done = repo.sha.clone()
             }
-            if item.repo.sha != repo.sha || item.repo.private != repo.private {
+            if item.repo != repo {
                 if item.queued != 0 && !self.is_running(&item.repo) {
                     let reason = if item.repo.sha != repo.sha {
                         format!("Superseded by {} before launch.", repo.sha)
+                    } else if item.repo.name != repo.name {
+                        "Repository renamed before launch.".into()
                     } else {
                         "Repository visibility changed before launch.".into()
                     };
                     self.record_unrun(&item, Stage::Skipped, reason, time);
                 }
-                // A revision approval cannot survive a visibility change.
+                // A revision approval only applies to the reviewed repository details.
                 item.manual.clear();
                 item.attempt = 0;
                 item.retry = 0;
@@ -453,7 +449,27 @@ fn read_board(config: &Config) -> Result<Board> {
     }
     Ok(board)
 }
-fn request(id: &str, platform: &str) -> Result<()> {
+#[derive(Deserialize)]
+pub struct Selection {
+    session: String,
+    repo: Repo,
+    queued: u64,
+}
+impl Selection {
+    fn validate<'a>(&self, board: &'a Board) -> Result<&'a Item> {
+        board
+            .items
+            .get(&self.repo.id)
+            .filter(|item| {
+                !self.session.is_empty()
+                    && board.session == self.session
+                    && item.repo == self.repo
+                    && item.queued == self.queued
+            })
+            .ok_or_else(|| "The worker or project changed. Review the revision again.".into())
+    }
+}
+fn request(target: Option<Selection>, platform: &str) -> Result<()> {
     if !matches!(
         platform,
         "source" | "linux" | "windows" | "refresh" | "cancel"
@@ -472,12 +488,10 @@ fn request(id: &str, platform: &str) -> Result<()> {
     if platform == "refresh" {
         return save("request-all-refresh", &());
     }
-    let (id, expected) = id.split_once(':').ok_or("Select a revision first.")?;
+    let selection = target.ok_or("Select a revision first.")?;
     let board: Board = load("board.json")?;
-    let item = board.items.get(id).ok_or("Refresh your repository list.")?;
-    if expected != item.repo.sha {
-        return Err("Commit changed. Review the new revision.".into());
-    }
+    let item = selection.validate(&board)?;
+    let id = &item.repo.id;
     let cancelling = platform == "cancel";
     if cancelling && (item.queued == 0 || board.is_running(&item.repo)) {
         return Err("Only a waiting job can be cancelled.".into());
@@ -514,6 +528,7 @@ pub async fn status() -> Result<Value> {
 #[tauri::command]
 pub async fn control(
     action: String,
+    selection: Option<Selection>,
     scope: String,
     level: usize,
     trust: Trust,
@@ -522,7 +537,7 @@ pub async fn control(
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
         "start" => enable(scope, level, trust, identity),
         "stop" => service::pause(),
-        p => request(&scope, p),
+        p => request(selection, p),
     })
     .await
     .map_err(|e| e.to_string())?
@@ -570,7 +585,11 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
                 .find(|i| Some(&i.repo.name) == args.get(1))
                 .ok_or("Unknown project")?;
             request(
-                &format!("{}:{}", item.repo.id, item.repo.sha),
+                Some(Selection {
+                    session: b.session.clone(),
+                    repo: item.repo.clone(),
+                    queued: item.queued,
+                }),
                 if args[0] == "--cancel" {
                     "cancel"
                 } else {
@@ -712,6 +731,45 @@ mod tests {
         b.reconcile(vec![repo("b", "2")], 22);
         assert_eq!(b.ready(22).unwrap().attempt, 0)
     }
+    #[test]
+    fn stale_selection_cannot_approve_or_cancel_a_different_job() {
+        let mut b = Board {
+            session: "first".into(),
+            ..Board::default()
+        };
+        b.reconcile(vec![repo("a", "1")], 1);
+        let selection = Selection {
+            session: b.session.clone(),
+            repo: repo("a", "1"),
+            queued: 0,
+        };
+        assert!(selection.validate(&b).is_ok());
+        b.session = "second".into();
+        assert!(selection.validate(&b).is_err());
+        b.session = "first".into();
+        b.items.get_mut("a").unwrap().repo.private = false;
+        assert!(selection.validate(&b).is_err());
+        b.items.get_mut("a").unwrap().repo.private = true;
+        b.approve(
+            Request {
+                repo: repo("a", "1"),
+                session: b.session.clone(),
+                platform: "linux".into(),
+                approved_at: 2,
+            },
+            2,
+        )
+        .unwrap();
+        assert!(selection.validate(&b).is_err());
+        let mut renamed = repo("a", "1");
+        renamed.name = "owner/new".into();
+        b.reconcile(vec![renamed], 3);
+        assert!(selection.validate(&b).is_err());
+        assert!(b.ready(3).is_none());
+        assert_eq!(b.history[0].stage, Stage::Skipped);
+        assert!(b.items["a"].manual.is_empty());
+    }
+
     #[test]
     fn manual_approval_is_bound_to_session_revision_and_visibility() {
         let mut board = Board {

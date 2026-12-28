@@ -348,6 +348,51 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn jobs_do_not_share_state_or_host_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("input.tgz");
+        let secret = dir.path().join("fixture-token");
+        std::fs::write(&secret, "inert-test-value").unwrap();
+        std::fs::write(
+            dir.path().join("priism-actions.sh"),
+            r#"set -eu
+test ! -e 'HOST_FIXTURE'
+test ! -e /tmp/previous-job
+test ! -e /work/previous-job
+touch /tmp/previous-job /work/previous-job
+test -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${SSH_AUTH_SOCK:-}"
+test -z "$(awk 'NR>1 {print $1}' /proc/net/route)"
+if touch /input.tgz 2>/dev/null; then exit 1; fi
+if touch /usr/priism-write-probe 2>/dev/null; then exit 1; fi
+head -c 40000 /dev/zero | tr '\000' x
+echo tail-marker
+"#
+            .replace(
+                "HOST_FIXTURE",
+                &secret.to_string_lossy().replace('\'', "'\\''"),
+            ),
+        )
+        .unwrap();
+        assert!(Command::new("tar")
+            .arg("czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.path())
+            .arg("./priism-actions.sh")
+            .status()
+            .unwrap()
+            .success());
+        for _ in 0..2 {
+            let (stage, passed, log) = sandbox(&archive, 0, true).unwrap();
+            assert_eq!(stage, Stage::Script);
+            assert!(passed, "{log}");
+            assert!(log.contains("[output truncated]"));
+            assert!(!log.contains("tail-marker"));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn project_check() {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("input.tgz");

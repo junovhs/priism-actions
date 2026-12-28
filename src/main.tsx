@@ -23,6 +23,7 @@ type Trust =
   | { mode: "safe" | "owner" }
   | { mode: "selected"; repositories: Record<string, boolean> };
 type Preview = { identity: string; projects: Repo[] };
+type Selection = { session: string; repo: Repo; queued: number };
 type Item = { repo: Repo; queued: number; retry: number };
 type Run = {
   name: string;
@@ -40,6 +41,7 @@ type Status = {
   queued: number;
   windows: boolean;
   board: {
+    session: string;
     items: Record<string, Item>;
     history: Run[];
     excluded?: Record<string, string>;
@@ -93,7 +95,7 @@ function App() {
     [busy, work] = useState(""),
     [filter, search] = useState(""),
     [expanded, expand] = useState(false),
-    [approval, confirm] = useState<{ repo: Repo; platform: string }>(),
+    [approval, confirm] = useState<{ repo: Repo; platform: string; session: string }>(),
     [notice, say] = useState("");
   const loaded = useRef(false),
     login = useRef("");
@@ -155,7 +157,7 @@ function App() {
       work("");
     }
   }
-  async function control(action: string, target = scope) {
+  async function control(action: string, selection?: Selection) {
     work(action);
     fail("");
     say("");
@@ -164,7 +166,7 @@ function App() {
     search("");
     try {
       await invoke("control", {
-        action, scope: target.trim(), level, trust,
+        action, scope: scope.trim(), level, trust, selection,
         identity: preview?.identity ?? "",
       });
       await refresh();
@@ -283,7 +285,7 @@ function App() {
             <button
               disabled={!!busy}
               className="btn secondary"
-              onClick={() => control("refresh", "")}
+              onClick={() => control("refresh")}
             >
               <RefreshCw size={15} />
               Scan now
@@ -475,7 +477,7 @@ function App() {
                     <button
                       className="btn secondary small"
                       disabled={!!busy}
-                      onClick={() => control("cancel", r.id + ":" + r.sha)}
+                      onClick={() => control("cancel", { session: b?.session ?? "", repo: r, queued })}
                     >
                       Cancel
                     </button>
@@ -483,7 +485,7 @@ function App() {
                   <button
                     className="btn secondary small"
                     disabled={!!busy || !!queued}
-                    onClick={() => confirm({ repo: r, platform: linux ? "linux" : "source" })}
+                    onClick={() => confirm({ session: b?.session ?? "", repo: r, platform: linux ? "linux" : "source" })}
                   >
                     {linux ? "Linux" : "Check source"}
                   </button>
@@ -491,7 +493,7 @@ function App() {
                     <button
                       className="btn secondary small"
                       disabled={!!busy || !!queued}
-                      onClick={() => confirm({ repo: r, platform: "windows" })}
+                      onClick={() => confirm({ session: b?.session ?? "", repo: r, platform: "windows" })}
                     >
                       <Monitor size={14} />
                       Windows
@@ -515,7 +517,7 @@ function App() {
           {approval && (
             <div className="output">
               <strong>
-                Run {approval.repo.name} at {approval.repo.sha.slice(0, 8)}?
+                Run {approval.repo.name} ({approval.repo.private ? "private" : "public"}) at {approval.repo.sha.slice(0, 8)}?
               </strong>
               <p className="lede">
                 {approval.platform === "windows"
@@ -533,7 +535,7 @@ function App() {
                     expand(false);
                     void control(
                       approval.platform,
-                      approval.repo.id + ":" + approval.repo.sha,
+                      { session: approval.session, repo: approval.repo, queued: 0 },
                     );
                   }}
                 >
