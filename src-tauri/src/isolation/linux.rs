@@ -247,8 +247,8 @@ impl IsolationBackend for LinuxBackend {
                     ("npm_config_audit", "false"),
                     ("npm_config_fund", "false"),
                     ("npm_config_ignore_scripts", "true"),
-                    ("npm_config_userconfig", "/dev/null"),
-                    ("npm_config_globalconfig", "/dev/null"),
+                    ("npm_config_userconfig", "/tmp/home/.npmrc"),
+                    ("npm_config_globalconfig", "/tmp/npm-global-rc"),
                 ],
             );
             cmd.args([
@@ -299,8 +299,8 @@ impl IsolationBackend for LinuxBackend {
                 ("npm_config_audit", "false"),
                 ("npm_config_fund", "false"),
                 ("npm_config_ignore_scripts", "true"),
-                ("npm_config_userconfig", "/dev/null"),
-                ("npm_config_globalconfig", "/dev/null"),
+                ("npm_config_userconfig", "/tmp/home/.npmrc"),
+                ("npm_config_globalconfig", "/tmp/npm-global-rc"),
             ],
         );
         verify_cmd.args([
