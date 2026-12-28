@@ -13,6 +13,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
+mod exec_linux;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
@@ -227,6 +229,36 @@ pub fn default_backend() -> Box<dyn IsolationBackend> {
     #[cfg(not(target_os = "linux"))]
     {
         Box::new(unsupported::UnsupportedBackend)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct UnsupportedStepRunner;
+
+#[cfg(not(target_os = "linux"))]
+impl crate::workflow::exec::StepRunner for UnsupportedStepRunner {
+    fn open_job(
+        &self,
+        _plan: &WorkflowPlan,
+        _job: &crate::workflow::JobPlan,
+        _req: &SnapshotRequest,
+        _scope: &str,
+        _effective_limits: &ResourceLimits,
+        _options: &crate::workflow::exec::ExecOptions,
+    ) -> Result<Box<dyn crate::workflow::exec::JobSession>, String> {
+        Err("Isolated workflow execution is only supported on Linux hosts.".to_owned())
+    }
+}
+
+#[allow(dead_code)] // Wired by ISS-17 Task 2/3.
+pub fn default_step_runner() -> Box<dyn crate::workflow::exec::StepRunner> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(exec_linux::LinuxStepRunner)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Box::new(UnsupportedStepRunner)
     }
 }
 
