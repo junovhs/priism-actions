@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-#[allow(dead_code)] // Wired in Task 2 CLI (--workflow-compare).
 pub const PARITY_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +117,6 @@ pub struct ParityReport {
     pub differences: Vec<ParityDifference>,
 }
 
-#[allow(dead_code)] // Wired in Task 2 CLI (--workflow-compare).
 pub fn parse_recorded_gh_run(bytes: &[u8]) -> Result<RecordedGhRun, String> {
     serde_json::from_slice(bytes)
         .map_err(|err| format!("Failed to parse recorded GitHub run JSON: {err}"))
@@ -126,7 +124,6 @@ pub fn parse_recorded_gh_run(bytes: &[u8]) -> Result<RecordedGhRun, String> {
 
 /// Parses an RFC-3339 timestamp (UTC `Z` or `±HH:MM` offset, optional fractional
 /// seconds) into Unix epoch milliseconds without external date crates.
-#[allow(dead_code)] // Wired via compare_workflow_run in Task 2 CLI.
 pub fn parse_rfc3339_ms(ts: &str) -> Option<u64> {
     let s = ts.trim();
     let bytes = s.as_bytes();
@@ -243,7 +240,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-#[allow(dead_code)] // Wired via compare_workflow_run in Task 2 CLI.
 pub fn elapsed_ms_between(started_at: Option<&str>, completed_at: Option<&str>) -> Option<u64> {
     let start = parse_rfc3339_ms(started_at?)?;
     let end = parse_rfc3339_ms(completed_at?)?;
@@ -252,7 +248,6 @@ pub fn elapsed_ms_between(started_at: Option<&str>, completed_at: Option<&str>) 
 
 /// Identifies GitHub Actions internal lifecycle bookend steps so they are
 /// recorded separately rather than flagged as missing workflow YAML steps.
-#[allow(dead_code)] // Wired via compare_workflow_run in Task 2 CLI.
 pub fn is_github_lifecycle_step(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed == "Set up job"
@@ -263,7 +258,6 @@ pub fn is_github_lifecycle_step(name: &str) -> bool {
 
 /// Returns the canonical GitHub Actions step label for a recorded `StepRunResult`,
 /// matching `workflow::exec::canonical_step_label`.
-#[allow(dead_code)] // Wired via compare_workflow_run in Task 2 CLI.
 pub fn canonical_step_run_label(step: &StepRunResult) -> String {
     if let Some(name) = step
         .name
@@ -348,7 +342,6 @@ fn recorded_run_elapsed_ms(recorded: &RecordedGhRun) -> Option<u64> {
     max_end.checked_sub(min_start)
 }
 
-#[allow(dead_code)] // Wired in Task 2 CLI (--workflow-compare).
 pub fn compare_workflow_run(local: &WorkflowRunResult, recorded: &RecordedGhRun) -> ParityReport {
     let mut differences = Vec::new();
     let revision_matches = local.revision == recorded.head_sha;
@@ -762,7 +755,6 @@ fn fmt_failure_kind(kind: Option<FailureKind>) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // Wired in Task 2 CLI (--workflow-compare).
 pub fn format_parity_text(report: &ParityReport) -> String {
     let mut out = String::new();
     let verdict = if report.parity_passed { "PASS" } else { "DIFF" };
@@ -859,7 +851,6 @@ pub fn format_parity_text(report: &ParityReport) -> String {
     out
 }
 
-#[allow(dead_code)] // Wired in Task 2 CLI (--workflow-compare).
 pub fn format_parity_json(report: &ParityReport) -> Result<String, String> {
     serde_json::to_string_pretty(report)
         .map_err(|err| format!("Failed to serialize parity report JSON: {err}"))
