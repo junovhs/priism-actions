@@ -115,6 +115,10 @@ pub(super) struct LocalSnapshotRef {
     pub allow_network_prep: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::workflow::limits::ResourceLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_jobs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<crate::workflow::browser::BrowserProfileConfig>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub(super) struct Item {
@@ -1227,6 +1231,8 @@ mod tests {
             cache_dir: None,
             allow_network_prep,
             limits: None,
+            selected_jobs: None,
+            browser: None,
         };
 
         let r1 = board
