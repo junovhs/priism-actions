@@ -204,7 +204,6 @@ impl Board {
         self.history.truncate(12);
     }
 
-    #[allow(dead_code)] // Wired by ISS-17 Task 3 (--workflow-run CLI).
     pub(super) fn enqueue_local_snapshot(
         &mut self,
         snapshot: LocalSnapshotRef,
@@ -258,7 +257,6 @@ impl Board {
         Ok(repo)
     }
 
-    #[allow(dead_code)] // Wired by ISS-17 Task 3 (--workflow-run CLI).
     pub(super) fn approve_local_snapshot(
         &mut self,
         session: &str,

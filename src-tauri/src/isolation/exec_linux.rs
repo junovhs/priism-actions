@@ -25,12 +25,9 @@ use std::time::{Duration, Instant};
 use tar::{Archive, EntryType};
 use tempfile::TempDir;
 
-#[allow(dead_code)] // Wired by ISS-17 Task 2/3.
 const PYTHON_MOUNT: &str = "/opt/priism/python";
-#[allow(dead_code)]
 const NODE_MOUNT: &str = "/opt/priism/node";
 
-#[allow(dead_code)]
 const RESERVED_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
@@ -55,7 +52,6 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "npm_config_update_notifier",
 ];
 
-#[allow(dead_code)] // Wired by ISS-17 Task 2/3 via isolation::default_step_runner().
 pub struct LinuxStepRunner;
 
 impl StepRunner for LinuxStepRunner {
@@ -157,7 +153,6 @@ impl StepRunner for LinuxStepRunner {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 struct LinuxJobSession {
     _job_tmp: TempDir,
     work_dir: PathBuf,
@@ -208,7 +203,6 @@ impl JobSession for LinuxJobSession {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 impl LinuxJobSession {
     fn run_setup_python(&mut self, remaining_timeout_secs: u64) -> StepOutcome {
         let Some(tool) = self.python_tool.clone() else {
@@ -444,7 +438,6 @@ impl LinuxJobSession {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn runner_error(message: impl Into<String>) -> StepOutcome {
     let msg = message.into();
     let (output, truncated) = truncate_output_tail(msg.as_bytes(), MAX_STEP_OUTPUT_BYTES);
@@ -458,7 +451,6 @@ fn runner_error(message: impl Into<String>) -> StepOutcome {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn sandbox_tool_paths(
     tool: &ResolvedTool,
     mount_point: &'static str,
@@ -476,7 +468,6 @@ fn sandbox_tool_paths(
     (base, exe.to_string_lossy().into_owned(), bin_dir)
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn build_offline_sandbox_cmd(
     limits: &ResourceLimits,
     path_env: &str,
@@ -548,14 +539,12 @@ fn build_offline_sandbox_cmd(
     cmd
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 struct TailBuffer {
     cap: usize,
     data: VecDeque<u8>,
     omitted: usize,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 impl TailBuffer {
     fn new(cap: usize) -> Self {
         Self {
@@ -604,7 +593,6 @@ impl TailBuffer {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn run_step_command(mut cmd: Command, timeout_secs: u64, start: Instant) -> StepOutcome {
     let mut child = match cmd
         .stdin(Stdio::null())
@@ -717,7 +705,6 @@ fn run_step_command(mut cmd: Command, timeout_secs: u64, start: Instant) -> Step
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn validate_working_dir(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw == "." {
         return Ok(".".to_owned());
@@ -750,7 +737,6 @@ fn validate_working_dir(raw: &str) -> Result<String, String> {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn materialize_snapshot(req: &SnapshotRequest, dest: &Path) -> Result<(), String> {
     match req {
         SnapshotRequest::GitCommit {
@@ -768,7 +754,6 @@ fn materialize_snapshot(req: &SnapshotRequest, dest: &Path) -> Result<(), String
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn materialize_git_archive(repo_path: &str, revision: &str, dest: &Path) -> Result<(), String> {
     let canonical_repo = fs::canonicalize(repo_path)
         .map_err(|e| format!("Failed to resolve git repository '{repo_path}': {e}"))?;
@@ -853,7 +838,6 @@ fn materialize_git_archive(repo_path: &str, revision: &str, dest: &Path) -> Resu
     Ok(())
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn materialize_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
     let file = File::open(archive_path)
         .map_err(|e| format!("Failed to open archive '{}': {e}", archive_path.display()))?;
@@ -861,7 +845,6 @@ fn materialize_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
     unpack_tar_bounded(decoder, dest, MAX_ARCHIVE_EXPANDED_BYTES)
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn sanitize_archive_rel_path(path: &Path) -> Result<PathBuf, String> {
     let mut clean = PathBuf::new();
     for comp in path.components() {
@@ -879,7 +862,6 @@ fn sanitize_archive_rel_path(path: &Path) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn validate_relative_link_target(entry_rel: &Path, target: &Path) -> Result<(), String> {
     if target.is_absolute() {
         return Err(format!(
@@ -922,7 +904,6 @@ fn validate_relative_link_target(entry_rel: &Path, target: &Path) -> Result<(), 
     Ok(())
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn unpack_tar_bounded(reader: impl Read, dest: &Path, max_bytes: u64) -> Result<(), String> {
     let mut archive = Archive::new(reader);
     let mut total_bytes: u64 = 0;

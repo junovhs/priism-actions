@@ -504,3 +504,66 @@ fn workflow_run_coldworlds_pinned_snapshot() {
         "Coldworlds git status changed"
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn workflow_run_pins_symbolic_head_to_resolved_commit_sha() {
+    let yaml = r#"name: Pin HEAD
+on: [push]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Echo ok
+        run: echo pinned-ok
+"#;
+    let (repo, sha) = init_git_fixture(&[(".github/workflows/ci.yml", yaml, 0o644)]);
+    assert_eq!(sha.len(), 40);
+    assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    let out = run_workflow_cli(
+        &[
+            "--git",
+            repo.path().to_str().unwrap(),
+            "HEAD",
+            "--approve",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.path().to_str().unwrap(),
+            "--json",
+        ],
+        &[],
+        true,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let wf: Value = serde_json::from_slice(&out.stdout).expect("WorkflowRunResult json on stdout");
+    assert_eq!(wf["passed"], Value::Bool(true));
+    assert_eq!(
+        wf["revision"],
+        Value::String(sha.clone()),
+        "WorkflowRunResult.revision must be pinned to the resolved 40-char SHA"
+    );
+    assert_ne!(wf["revision"], Value::String("HEAD".into()));
+
+    let board_raw =
+        fs::read_to_string(state_dir.path().join("board.json")).expect("board.json missing");
+    let board: Value = serde_json::from_str(&board_raw).expect("board json");
+    assert_eq!(
+        board["history"][0]["sha"],
+        Value::String(sha),
+        "board.json history[0].sha must be pinned to the resolved 40-char SHA"
+    );
+    assert_ne!(board["history"][0]["sha"], Value::String("HEAD".into()));
+}

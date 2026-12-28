@@ -1219,10 +1219,14 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
         }
     };
 
+    let resolved_revision = match &plan.source {
+        workflow::WorkflowSource::GitSnapshot { revision, .. } => revision.clone(),
+        _ => parsed.revision.clone(),
+    };
     let timestamp = runner::now();
     let snapshot = runner::LocalSnapshotRef {
         repo_path: parsed.repo_path,
-        revision: parsed.revision,
+        revision: resolved_revision,
         workflow_path: parsed.workflow_path,
         cache_dir: parsed
             .cache_dir

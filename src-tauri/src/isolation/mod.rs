@@ -250,7 +250,6 @@ impl crate::workflow::exec::StepRunner for UnsupportedStepRunner {
     }
 }
 
-#[allow(dead_code)] // Wired by ISS-17 Task 2/3.
 pub fn default_step_runner() -> Box<dyn crate::workflow::exec::StepRunner> {
     #[cfg(target_os = "linux")]
     {

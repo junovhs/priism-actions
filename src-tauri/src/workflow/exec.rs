@@ -9,12 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Instant;
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub const WORKFLOW_RUN_SCHEMA_VERSION: u32 = 1;
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub const MAX_STEP_OUTPUT_BYTES: usize = 32 * 1024;
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
@@ -24,7 +21,6 @@ pub enum StepStatus {
     RunnerError,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -34,7 +30,6 @@ pub enum JobStatus {
     RunnerError,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureKind {
@@ -42,7 +37,6 @@ pub enum FailureKind {
     Runner,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedToolSummary {
     pub kind: ToolKind,
@@ -50,7 +44,6 @@ pub struct ResolvedToolSummary {
     pub resolved_version: String,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRunResult {
     pub index: usize,
@@ -67,7 +60,6 @@ pub struct StepRunResult {
     pub truncated: bool,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRunResult {
     pub job_id: String,
@@ -79,7 +71,6 @@ pub struct JobRunResult {
     pub steps: Vec<StepRunResult>,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowRunResult {
     pub schema_version: u32,
@@ -93,7 +84,6 @@ pub struct WorkflowRunResult {
     pub jobs: Vec<JobRunResult>,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecOptions {
     pub allow_network_prep: bool,
@@ -101,7 +91,6 @@ pub struct ExecOptions {
     pub cache_root: PathBuf,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepOutcome {
     pub status: StepStatus,
@@ -112,7 +101,6 @@ pub struct StepOutcome {
     pub truncated: bool,
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub trait JobSession {
     fn resolved_tools(&self) -> Vec<ResolvedToolSummary>;
 
@@ -124,7 +112,6 @@ pub trait JobSession {
     ) -> StepOutcome;
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub trait StepRunner {
     fn open_job(
         &self,
@@ -137,7 +124,6 @@ pub trait StepRunner {
     ) -> Result<Box<dyn JobSession>, String>;
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn step_kind_label(kind: &StepKind) -> &'static str {
     match kind {
         StepKind::Checkout(_) => "checkout",
@@ -148,7 +134,6 @@ pub fn step_kind_label(kind: &StepKind) -> &'static str {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn step_command_value(kind: &StepKind) -> Option<String> {
     match kind {
         StepKind::Checkout(s) => Some(s.action.raw.clone()),
@@ -159,7 +144,6 @@ pub fn step_command_value(kind: &StepKind) -> Option<String> {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn step_working_directory(kind: &StepKind) -> Option<String> {
     match kind {
         StepKind::Run(s) => Some(s.working_directory.clone()),
@@ -189,7 +173,6 @@ pub fn canonical_step_label(step: &StepPlan) -> String {
 
 /// Truncates raw output to at most `max_bytes`, preserving the tail so compiler
 /// and test failure messages at the end of a step remain visible.
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn truncate_output_tail(raw: &[u8], max_bytes: usize) -> (String, bool) {
     if raw.len() <= max_bytes {
         return (String::from_utf8_lossy(raw).into_owned(), false);
@@ -213,7 +196,6 @@ pub fn truncate_output_tail(raw: &[u8], max_bytes: usize) -> (String, bool) {
     (out, true)
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn workflow_path_from_source(source: &WorkflowSource) -> String {
     match source {
         WorkflowSource::GitSnapshot { workflow_path, .. } => workflow_path.clone(),
@@ -223,18 +205,16 @@ fn workflow_path_from_source(source: &WorkflowSource) -> String {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn revision_from_plan(plan: &WorkflowPlan, req: &SnapshotRequest) -> String {
-    match req {
-        SnapshotRequest::GitCommit { revision, .. } => revision.clone(),
-        _ => match &plan.source {
-            WorkflowSource::GitSnapshot { revision, .. } => revision.clone(),
+    match &plan.source {
+        WorkflowSource::GitSnapshot { revision, .. } => revision.clone(),
+        _ => match req {
+            SnapshotRequest::GitCommit { revision, .. } => revision.clone(),
             _ => plan.sha256.clone(),
         },
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn make_skipped_step(step: &StepPlan) -> StepRunResult {
     StepRunResult {
         index: step.index,
@@ -252,7 +232,6 @@ fn make_skipped_step(step: &StepPlan) -> StepRunResult {
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn make_job_runner_error(
     job: &JobPlan,
     elapsed_ms: u64,
@@ -301,7 +280,6 @@ fn make_job_runner_error(
 ///   `k+1..N` are recorded as `StepStatus::Skipped` with `elapsed_ms: 0`.
 /// - `FailureKind::Project` (step exited non-zero) is kept strictly distinct
 ///   from `FailureKind::Runner` (prep/checkout/sandbox/timeout/infra error).
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn execute_workflow_plan(
     plan: &WorkflowPlan,
     req: &SnapshotRequest,
@@ -350,7 +328,6 @@ pub fn execute_workflow_plan(
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn execute_single_job(
     plan: &WorkflowPlan,
     job: &JobPlan,
@@ -489,13 +466,11 @@ fn execute_single_job(
     }
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn format_run_json(result: &WorkflowRunResult) -> Result<String, String> {
     serde_json::to_string_pretty(result)
         .map_err(|e| format!("Failed to serialize workflow run result: {e}"))
 }
 
-#[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 pub fn format_run_text(result: &WorkflowRunResult) -> String {
     let mut out = String::new();
     let title = result

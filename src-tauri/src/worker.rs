@@ -68,8 +68,10 @@ fn execute_workflow_request(
 
 #[cfg(target_os = "linux")]
 fn inspect_tarball_entries(archive: &std::path::Path) -> Result<(bool, bool)> {
+    use std::io::Read;
     let file = fs::File::open(archive).map_err(err)?;
-    let gz = flate2::read::GzDecoder::new(file);
+    let max_bytes = crate::workflow::snapshot::MAX_ARCHIVE_EXPANDED_BYTES;
+    let gz = flate2::read::GzDecoder::new(file).take(max_bytes);
     let mut tar = tar::Archive::new(gz);
     let mut has_script = false;
     let mut has_ci_yml = false;
@@ -86,6 +88,15 @@ fn inspect_tarball_entries(archive: &std::path::Path) -> Result<(bool, bool)> {
         if rel == std::path::Path::new(DEFAULT_WORKFLOW_PATH) {
             has_ci_yml = true;
         }
+    }
+    let mut stream = tar.into_inner();
+    if !has_script {
+        std::io::copy(&mut stream, &mut std::io::sink()).map_err(err)?;
+    }
+    if stream.limit() == 0 {
+        return Err(format!(
+            "Archive reaches the {max_bytes} byte expanded size limit."
+        ));
     }
     Ok((has_script, has_ci_yml))
 }
@@ -205,13 +216,11 @@ fn execute_item(item: Item, config: Config) -> Result<Run> {
     execute_item_with_runner(item, config, runner.as_ref())
 }
 
-#[allow(dead_code)] // Wired by ISS-17 Task 3 (--workflow-run CLI).
 pub fn run_one_ready_job(config: &Config) -> Result<Option<Record>> {
     let runner = crate::isolation::default_step_runner();
     run_one_ready_job_with_runner(config, runner.as_ref())
 }
 
-#[allow(dead_code)] // Called by run_one_ready_job and unit tests.
 fn run_one_ready_job_with_runner(
     config: &Config,
     step_runner: &dyn StepRunner,
