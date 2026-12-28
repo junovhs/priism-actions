@@ -34,7 +34,6 @@ pub fn resolve_browser_runtime(
     resolve_browser_runtime_with_env(config, |key| std::env::var_os(key))
 }
 
-#[allow(dead_code)] // Wired into Linux sandbox execution in ISS-20 Task 2.
 pub fn resolve_browser_runtime_with_env<F>(
     config: &BrowserProfileConfig,
     get_env: F,

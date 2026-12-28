@@ -93,9 +93,11 @@ impl StepRunner for LinuxStepRunner {
             .map_err(|e| format!("Failed to create disposable job temp dir: {e}"))?;
         let work_dir = job_tmp.path().join("work");
         let venv_dir = job_tmp.path().join("venv");
+        let runner_temp_dir = job_tmp.path().join("runner-temp");
         let hosts_file = job_tmp.path().join("hosts");
         ensure_private_dir(&work_dir)?;
         ensure_private_dir(&venv_dir)?;
+        ensure_private_dir(&runner_temp_dir)?;
         fs::write(&hosts_file, "127.0.0.1 localhost\n::1 localhost\n")
             .map_err(|e| format!("Failed to write synthetic /etc/hosts: {e}"))?;
 
@@ -165,6 +167,7 @@ impl StepRunner for LinuxStepRunner {
             _job_tmp: job_tmp,
             work_dir,
             venv_dir,
+            runner_temp_dir,
             hosts_file,
             cache,
             limits: effective_limits.clone(),
@@ -181,6 +184,7 @@ struct LinuxJobSession {
     _job_tmp: TempDir,
     work_dir: PathBuf,
     venv_dir: PathBuf,
+    runner_temp_dir: PathBuf,
     hosts_file: PathBuf,
     cache: JobCacheLayout,
     limits: ResourceLimits,
@@ -239,7 +243,13 @@ impl LinuxJobSession {
         let path_env = format!("{tool_bin_dir}:/usr/bin:/bin");
         let step_limits = self.step_limits(remaining_timeout_secs);
 
-        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file, None);
+        let mut cmd = build_offline_sandbox_cmd(
+            &step_limits,
+            &path_env,
+            &self.hosts_file,
+            &self.runner_temp_dir,
+            None,
+        );
         if !tool.is_system_usr {
             cmd.arg("--ro-bind").arg(&tool.root_dir).arg(tool_mount);
         }
@@ -341,6 +351,7 @@ impl LinuxJobSession {
             &step_limits,
             &path_env,
             &self.hosts_file,
+            &self.runner_temp_dir,
             self.browser_runtime.as_ref(),
         );
 
@@ -501,6 +512,7 @@ fn build_offline_sandbox_cmd(
     limits: &ResourceLimits,
     path_env: &str,
     hosts_file: &Path,
+    runner_temp_dir: &Path,
     browser_runtime: Option<&ResolvedBrowserRuntime>,
 ) -> Command {
     let unit_name = next_step_unit_name();
@@ -587,6 +599,9 @@ fn build_offline_sandbox_cmd(
         "--tmpfs",
         "/tmp",
     ]);
+    cmd.arg("--bind")
+        .arg(runner_temp_dir)
+        .arg("/tmp/runner-temp");
     cmd.arg("--ro-bind").arg(hosts_file).arg("/etc/hosts");
     if let Some(rt) = browser_runtime {
         cmd.args(["--tmpfs", "/dev/shm"]);
@@ -1363,6 +1378,8 @@ jobs:
     fn browser_sandbox_cmd_raises_tasks_max_and_sets_unit_cleanup_props() {
         let tmp = tempfile::tempdir().unwrap();
         let hosts = tmp.path().join("hosts");
+        let runner_temp = tmp.path().join("runner-temp");
+        fs::create_dir_all(&runner_temp).unwrap();
         fs::write(&hosts, "127.0.0.1 localhost\n::1 localhost\n").unwrap();
         let limits = ResourceLimits {
             cpu_cores: 1,
@@ -1371,7 +1388,8 @@ jobs:
             tasks_max: 64,
         };
 
-        let base_cmd = build_offline_sandbox_cmd(&limits, "/usr/bin:/bin", &hosts, None);
+        let base_cmd =
+            build_offline_sandbox_cmd(&limits, "/usr/bin:/bin", &hosts, &runner_temp, None);
         let base_args: Vec<String> = base_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1384,6 +1402,22 @@ jobs:
         assert!(base_args.contains(&"RUNNER_OS".to_owned()));
         assert!(base_args.contains(&"GITHUB_WORKSPACE".to_owned()));
         assert!(!base_args.contains(&"/dev/shm".to_owned()));
+        let tmpfs_tmp_idx = base_args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
+            .expect("missing --tmpfs /tmp");
+        let bind_rt_idx = base_args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == runner_temp.to_string_lossy()
+                    && w[2] == "/tmp/runner-temp"
+            })
+            .expect("missing --bind <runner-temp> /tmp/runner-temp");
+        assert!(
+            bind_rt_idx > tmpfs_tmp_idx,
+            "--bind /tmp/runner-temp must come after --tmpfs /tmp"
+        );
         let base_unit_idx = base_args.iter().position(|a| a == "--unit").unwrap();
         let base_unit = base_args[base_unit_idx + 1].clone();
         assert!(base_unit.starts_with("priism-step-"));
@@ -1400,7 +1434,8 @@ jobs:
                 PathBuf::from("/usr/lib/x86_64-linux-gnu/lapack"),
             ],
         };
-        let br_cmd = build_offline_sandbox_cmd(&limits, "/usr/bin:/bin", &hosts, Some(&rt));
+        let br_cmd =
+            build_offline_sandbox_cmd(&limits, "/usr/bin:/bin", &hosts, &runner_temp, Some(&rt));
         let br_args: Vec<String> = br_cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -1696,5 +1731,94 @@ jobs:
         assert!(result.jobs[0].steps[0]
             .output
             .contains("Playwright browsers directory"));
+    }
+
+    #[test]
+    fn runner_temp_persists_across_steps_isolated_between_jobs_and_cleaned_up() {
+        let marker_name = format!("handoff-{}.txt", std::process::id());
+        let marker_value = format!("step1-payload-{}", std::process::id());
+        let yaml = format!(
+            r#"
+name: RunnerTempPersistence
+on: [push]
+jobs:
+  producer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Write handoff
+        run: |
+          test "$RUNNER_TEMP" = "/tmp/runner-temp"
+          printf '%s' "{marker_value}" > "$RUNNER_TEMP/{marker_name}"
+      - name: Read handoff
+        run: |
+          test "$(cat "$RUNNER_TEMP/{marker_name}")" = "{marker_value}"
+          echo "HANDOFF_READ_OK"
+  sibling:
+    runs-on: ubuntu-latest
+    needs: [producer]
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Confirm isolated runner temp
+        run: |
+          test ! -e "$RUNNER_TEMP/{marker_name}"
+          echo "SIBLING_ISOLATED_OK"
+"#
+        );
+
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", &yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            &yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 30,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &req, "test/runner-temp", &opts, &LinuxStepRunner);
+        assert!(
+            result.passed,
+            "expected multi-step $RUNNER_TEMP workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        let producer = result.jobs.iter().find(|j| j.job_id == "producer").unwrap();
+        assert!(producer.steps[2].output.contains("HANDOFF_READ_OK"));
+        let sibling = result.jobs.iter().find(|j| j.job_id == "sibling").unwrap();
+        assert!(sibling.steps[1].output.contains("SIBLING_ISOLATED_OK"));
+
+        let leaked: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("priism-job-"))
+                    && p.join("runner-temp").join(&marker_name).exists()
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "runner-temp leaked after job completion: {leaked:?}"
+        );
     }
 }
