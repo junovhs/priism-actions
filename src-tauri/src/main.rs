@@ -1,4 +1,5 @@
 mod github;
+mod isolation;
 mod runner;
 #[cfg(any(test, not(target_os = "linux")))]
 mod source;
@@ -495,10 +496,458 @@ fn run_workflow_plan_cli(args: &[String]) -> i32 {
     }
 }
 
+fn workflow_prep_usage() -> &'static str {
+    "Usage: priism-actions --workflow-prep (--git <REPO> <REV> [--workflow <PATH>] | --archive <TGZ> [--workflow <PATH>] | --file <YAML>) [--job <ID>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--allow-network] [--json]"
+}
+
+struct WorkflowPrepArgs {
+    request: workflow::snapshot::SnapshotRequest,
+    scope: String,
+    job: Option<String>,
+    cache_dir: Option<std::path::PathBuf>,
+    limits: workflow::limits::ResourceLimits,
+    allow_network: bool,
+    json: bool,
+}
+
+fn parse_workflow_prep_args(args: &[String]) -> Result<WorkflowPrepArgs> {
+    let mut source: Option<WorkflowCliSource> = None;
+    let mut workflow_path: Option<String> = None;
+    let mut job: Option<String> = None;
+    let mut cache_dir: Option<std::path::PathBuf> = None;
+    let mut limits = workflow::limits::ResourceLimits::workflow_default();
+    let mut seen_cpu = false;
+    let mut seen_mem = false;
+    let mut seen_timeout = false;
+    let mut allow_network = false;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--git" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let repo = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <REPO> after --git.\n{}", workflow_prep_usage())
+                })?;
+                let rev = args.get(i + 2).ok_or_else(|| {
+                    format!(
+                        "Missing <REV> after --git <REPO>.\n{}",
+                        workflow_prep_usage()
+                    )
+                })?;
+                source = Some(WorkflowCliSource::Git {
+                    repo: repo.clone(),
+                    rev: rev.clone(),
+                });
+                i += 3;
+            }
+            "--archive" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let archive = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <TGZ> after --archive.\n{}", workflow_prep_usage())
+                })?;
+                source = Some(WorkflowCliSource::Archive {
+                    archive: archive.clone(),
+                });
+                i += 2;
+            }
+            "--file" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let file = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <YAML> after --file.\n{}", workflow_prep_usage())
+                })?;
+                source = Some(WorkflowCliSource::File { file: file.clone() });
+                i += 2;
+            }
+            "--workflow" => {
+                if workflow_path.is_some() {
+                    return Err(format!(
+                        "Duplicate --workflow flag.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <PATH> after --workflow.\n{}",
+                        workflow_prep_usage()
+                    )
+                })?;
+                workflow_path = Some(path.clone());
+                i += 2;
+            }
+            "--job" => {
+                if job.is_some() {
+                    return Err(format!("Duplicate --job flag.\n{}", workflow_prep_usage()));
+                }
+                let id = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <ID> after --job.\n{}", workflow_prep_usage())
+                })?;
+                job = Some(id.clone());
+                i += 2;
+            }
+            "--cache-dir" => {
+                if cache_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --cache-dir flag.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <DIR> after --cache-dir.\n{}",
+                        workflow_prep_usage()
+                    )
+                })?;
+                cache_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--cpu" => {
+                if seen_cpu {
+                    return Err(format!("Duplicate --cpu flag.\n{}", workflow_prep_usage()));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <N> after --cpu.\n{}", workflow_prep_usage())
+                })?;
+                limits.cpu_cores = raw.parse::<u32>().map_err(|_| {
+                    format!("Invalid --cpu value '{raw}'.\n{}", workflow_prep_usage())
+                })?;
+                seen_cpu = true;
+                i += 2;
+            }
+            "--memory-mib" => {
+                if seen_mem {
+                    return Err(format!(
+                        "Duplicate --memory-mib flag.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <M> after --memory-mib.\n{}", workflow_prep_usage())
+                })?;
+                limits.memory_mib = raw.parse::<u32>().map_err(|_| {
+                    format!(
+                        "Invalid --memory-mib value '{raw}'.\n{}",
+                        workflow_prep_usage()
+                    )
+                })?;
+                seen_mem = true;
+                i += 2;
+            }
+            "--timeout-secs" => {
+                if seen_timeout {
+                    return Err(format!(
+                        "Duplicate --timeout-secs flag.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <S> after --timeout-secs.\n{}",
+                        workflow_prep_usage()
+                    )
+                })?;
+                limits.timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "Invalid --timeout-secs value '{raw}'.\n{}",
+                        workflow_prep_usage()
+                    )
+                })?;
+                seen_timeout = true;
+                i += 2;
+            }
+            "--allow-network" => {
+                if allow_network {
+                    return Err(format!(
+                        "Duplicate --allow-network flag.\n{}",
+                        workflow_prep_usage()
+                    ));
+                }
+                allow_network = true;
+                i += 1;
+            }
+            "--json" => {
+                if json {
+                    return Err(format!("Duplicate --json flag.\n{}", workflow_prep_usage()));
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}' for --workflow-prep.\n{}",
+                    workflow_prep_usage()
+                ));
+            }
+        }
+    }
+
+    limits.validate()?;
+
+    let source = source.ok_or_else(|| {
+        format!(
+            "Missing workflow source flag (--git, --archive, or --file).\n{}",
+            workflow_prep_usage()
+        )
+    })?;
+
+    let (request, scope) = match source {
+        WorkflowCliSource::Git { repo, rev } => {
+            let scope = repo.clone();
+            let req = workflow::snapshot::SnapshotRequest::GitCommit {
+                repo_path: repo,
+                revision: rev,
+                workflow_path: workflow_path
+                    .unwrap_or_else(|| workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned()),
+            };
+            (req, scope)
+        }
+        WorkflowCliSource::Archive { archive } => {
+            let scope = archive.clone();
+            let req = workflow::snapshot::SnapshotRequest::Archive {
+                archive_path: archive,
+                workflow_path: workflow_path
+                    .unwrap_or_else(|| workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned()),
+            };
+            (req, scope)
+        }
+        WorkflowCliSource::File { file } => {
+            if workflow_path.is_some() {
+                return Err(format!(
+                    "--workflow cannot be combined with --file.\n{}",
+                    workflow_prep_usage()
+                ));
+            }
+            let scope = file.clone();
+            let req = workflow::snapshot::SnapshotRequest::File { path: file };
+            (req, scope)
+        }
+    };
+
+    Ok(WorkflowPrepArgs {
+        request,
+        scope,
+        job,
+        cache_dir,
+        limits,
+        allow_network,
+        json,
+    })
+}
+
+fn default_workflow_cache_dir() -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = dirs::home_dir().ok_or("User directory required")?;
+        Ok(home.join(".local/state/priism-actions/workflow-cache"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let base = dirs::data_local_dir().ok_or("Application data directory required")?;
+        Ok(base
+            .join("dev.strangesystems.priism-actions")
+            .join("workflow-cache"))
+    }
+}
+
+fn acquire_prep_lock(
+    cache_dir: Option<&std::path::Path>,
+) -> Result<(std::path::PathBuf, Option<std::fs::File>)> {
+    if let Some(dir) = cache_dir {
+        isolation::ensure_private_dir(dir)?;
+        let lock_path = dir.join("prep.lock");
+        let file = std::fs::File::create(&lock_path)
+            .map_err(|e| format!("Failed to open prep lock '{}': {e}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok((dir.to_path_buf(), Some(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "Another prep operation is holding '{}'.",
+                lock_path.display()
+            )),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(format!("Failed to lock '{}': {e}", lock_path.display()))
+            }
+        }
+    } else {
+        let dir = default_workflow_cache_dir()?;
+        let slot = runner::job_slot()?
+            .ok_or("Another job is running. Wait for it or use an isolated --cache-dir.")?;
+        Ok((dir, Some(slot)))
+    }
+}
+
+fn format_prep_report_text(report: &isolation::WorkflowPrepReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "Cache root: {}", report.cache_root.display());
+    let _ = writeln!(
+        out,
+        "Network fetch: {}",
+        if report.allow_network_fetch {
+            "enabled"
+        } else {
+            "disabled (offline-first)"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "Limits: {} CPU, {} MiB, {}s timeout, {} tasks",
+        report.limits.cpu_cores,
+        report.limits.memory_mib,
+        report.limits.timeout_secs,
+        report.limits.tasks_max
+    );
+    for job in &report.jobs {
+        let status = match job.status {
+            isolation::JobPrepStatus::Ready => "ready",
+            isolation::JobPrepStatus::Skipped => "skipped",
+            isolation::JobPrepStatus::Failed => "failed",
+        };
+        let _ = writeln!(
+            out,
+            "Job {}: {} (limits: {} CPU, {} MiB, {}s timeout)",
+            job.job_id,
+            status,
+            job.effective_limits.cpu_cores,
+            job.effective_limits.memory_mib,
+            job.effective_limits.timeout_secs
+        );
+        if let Some(root) = &job.cache_root {
+            let _ = writeln!(out, "  cache: {}", root.display());
+        }
+        for tool in &job.tools {
+            let state = match tool.cache_state {
+                isolation::CacheState::Hit => "hit",
+                isolation::CacheState::Populated => "populated",
+            };
+            let _ = writeln!(
+                out,
+                "  {}: {} -> {} (cache: {}, offline_verified: {}, key: {})",
+                tool.tool.display_name(),
+                tool.requested_version,
+                tool.resolved_version,
+                state,
+                tool.offline_verified,
+                &tool.cache_key[..tool.cache_key.len().min(12)]
+            );
+        }
+        for err in &job.errors {
+            let _ = writeln!(out, "  error: {err}");
+        }
+    }
+    out
+}
+
+fn run_workflow_prep_cli(args: &[String]) -> i32 {
+    let parsed = match parse_workflow_prep_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let plan = match workflow::plan_from_snapshot(&parsed.request) {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if !plan.launchable {
+        let rendered = if parsed.json {
+            match workflow::render::format_plan_json(&plan) {
+                Ok(out) => out,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 1;
+                }
+            }
+        } else {
+            workflow::render::format_plan_text(&plan)
+        };
+        if parsed.json {
+            println!("{rendered}");
+        } else {
+            print!("{rendered}");
+        }
+        return 2;
+    }
+
+    let (cache_root, _lock) = match acquire_prep_lock(parsed.cache_dir.as_deref()) {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let policy = isolation::PrepPolicy {
+        allow_network_fetch: parsed.allow_network,
+        limits: parsed.limits,
+        cache_root,
+    };
+    let resolver = workflow::toolchain::HostToolResolver::default();
+    let backend = isolation::default_backend();
+
+    let report = match isolation::prepare_workflow_jobs(
+        &plan,
+        &parsed.request,
+        &parsed.scope,
+        parsed.job.as_deref(),
+        &policy,
+        &resolver,
+        backend.as_ref(),
+    ) {
+        Ok(report) => report,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if parsed.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(e) => {
+                eprintln!("Failed to serialize prep report: {e}");
+                return 1;
+            }
+        }
+    } else {
+        print!("{}", format_prep_report_text(&report));
+    }
+
+    if report.all_ok() {
+        0
+    } else {
+        2
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--workflow-plan") {
         std::process::exit(run_workflow_plan_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--workflow-prep") {
+        std::process::exit(run_workflow_prep_cli(&args[1..]));
     }
     if let Some(r) = runner::cli(&args) {
         if let Err(e) = r {

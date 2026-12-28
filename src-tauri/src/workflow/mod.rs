@@ -1,7 +1,10 @@
 pub mod actions;
+pub mod deps;
+pub mod limits;
 pub mod parser;
 pub mod render;
 pub mod snapshot;
+pub mod toolchain;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

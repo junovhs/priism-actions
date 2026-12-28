@@ -90,6 +90,8 @@ pub struct Config {
     pub level: usize,
     #[serde(default)]
     pub trust: Trust,
+    #[serde(default)]
+    pub limits: Option<crate::workflow::limits::ResourceLimits>,
     identity: String,
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -473,6 +475,7 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
         identity: scan.identity.clone(),
         level,
         trust,
+        limits: None,
     };
     let registration = service::prepare()?;
     let mut board = read_board(&config)?;
@@ -947,5 +950,39 @@ mod tests {
         assert!(b.ready(3).unwrap().manual.is_empty());
         b.reconcile(vec![repo("a", "1")], 4);
         assert!(b.ready(4).is_none());
+    }
+
+    #[test]
+    fn legacy_config_without_limits_defaults_safely_and_round_trips() {
+        let legacy_json = r#"{"scope":"octo","level":0,"identity":"12345"}"#;
+        let legacy: Config = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.scope, "octo");
+        assert_eq!(legacy.level, 0);
+        assert!(matches!(legacy.trust, Trust::Safe));
+        assert!(legacy.limits.is_none());
+
+        let legacy_with_trust =
+            r#"{"scope":"octo","level":1,"trust":{"mode":"safe"},"identity":"12345"}"#;
+        let parsed: Config = serde_json::from_str(legacy_with_trust).unwrap();
+        assert!(matches!(parsed.trust, Trust::Safe));
+        assert!(parsed.limits.is_none());
+
+        let custom_limits = crate::workflow::limits::ResourceLimits {
+            cpu_cores: 4,
+            memory_mib: 8192,
+            timeout_secs: 1800,
+            tasks_max: 512,
+        };
+        let with_limits = Config {
+            scope: "octo".into(),
+            level: 2,
+            trust: Trust::Safe,
+            limits: Some(custom_limits.clone()),
+            identity: "12345".into(),
+        };
+        let encoded = serde_json::to_string(&with_limits).unwrap();
+        let decoded: Config = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded.trust, Trust::Safe));
+        assert_eq!(decoded.limits, Some(custom_limits));
     }
 }
