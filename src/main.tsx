@@ -28,7 +28,7 @@ type Item = { repo: Repo; queued: number; retry: number };
 type Run = {
   name: string;
   sha: string;
-  stage?: "source" | "tests" | "script" | "adapter" | "setup" | "unknown" | "skipped" | "cancelled";
+  stage?: "source" | "tests" | "script" | "adapter" | "setup" | "unknown" | "skipped" | "cancelled" | "interrupted";
   passed: boolean;
   log: string;
   time: number;
@@ -70,6 +70,8 @@ function stageSummary({ stage, passed }: Run) {
       return `Project script ${outcome} · Individual stages unknown`;
     case "adapter":
       return `Windows adapter ${outcome} · Individual stages unknown`;
+    case "interrupted":
+      return "Worker interrupted · Stage results unknown";
     case "setup":
       return "Job setup failed · Stages unknown";
     default:

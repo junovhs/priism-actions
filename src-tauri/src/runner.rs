@@ -51,14 +51,34 @@ pub(super) fn job_slot() -> Result<Option<fs::File>> {
 }
 
 fn save<T: Serialize>(name: &str, obj: &T) -> Result<()> {
-    let mut f = tempfile::NamedTempFile::new_in(root()).map_err(err)?;
-    serde_json::to_writer(&mut f, obj).map_err(|e| e.to_string())?;
+    replace_file(&root(), name, |file| {
+        serde_json::to_writer(file, obj).map_err(|e| e.to_string())
+    })
+    .map_err(|e| format!("Cannot save {name}: {e}"))
+}
+fn replace_file(
+    dir: &std::path::Path,
+    name: &str,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    write(f.as_file_mut())?;
     f.as_file().sync_all().map_err(err)?;
-    f.persist(root().join(name)).map_err(|e| e.to_string())?;
+    f.persist(dir.join(name)).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(err)?;
     Ok(())
 }
 fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> Result<T> {
-    match fs::read(root().join(name)) {
+    load_from(&root(), name)
+}
+fn load_from<T: serde::de::DeserializeOwned + Default>(
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<T> {
+    match fs::read(dir.join(name)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read {name}: {e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(err(e)),
@@ -141,7 +161,7 @@ impl Board {
             .is_some_and(|job| job.repo.id == repo.id && job.repo.sha == repo.sha)
     }
 
-    fn record_unrun(&mut self, item: &Item, stage: Stage, reason: String, time: u64) {
+    fn record_incomplete(&mut self, item: &Item, stage: Stage, reason: String, time: u64) {
         self.history.insert(
             0,
             Record {
@@ -177,7 +197,7 @@ impl Board {
         item.manual.clear();
         item.retry = 0;
         item.attempt = 0;
-        self.record_unrun(
+        self.record_incomplete(
             &cancelled,
             Stage::Cancelled,
             "Cancelled before launch.".into(),
@@ -216,7 +236,7 @@ impl Board {
     }
 
     fn expire_approvals(&mut self, time: u64) -> bool {
-        let mut expired = false;
+        let mut expired = Vec::new();
         for item in self.items.values_mut() {
             if item.manual.is_empty() || current_approval(item.approved_at, time) {
                 continue;
@@ -228,6 +248,7 @@ impl Board {
             {
                 continue;
             }
+            expired.push(item.clone());
             item.manual.clear();
             item.queued = 0;
             item.retry = 0;
@@ -236,9 +257,16 @@ impl Board {
                 "Approval expired for {}. Review the revision again.",
                 item.repo.name
             );
-            expired = true;
         }
-        expired
+        for item in &expired {
+            self.record_incomplete(
+                item,
+                Stage::Skipped,
+                "Approval expired before launch.".into(),
+                time,
+            );
+        }
+        !expired.is_empty()
     }
 
     fn apply_scan(&mut self, scan: discovery::Scan, time: u64) {
@@ -263,7 +291,7 @@ impl Board {
                     } else {
                         "Repository visibility changed before launch.".into()
                     };
-                    self.record_unrun(&item, Stage::Skipped, reason, time);
+                    self.record_incomplete(&item, Stage::Skipped, reason, time);
                 }
                 // A revision approval only applies to the reviewed repository details.
                 item.manual.clear();
@@ -280,7 +308,7 @@ impl Board {
         }
         for removed in old.values() {
             if removed.queued != 0 && !self.is_running(&removed.repo) {
-                self.record_unrun(
+                self.record_incomplete(
                     removed,
                     Stage::Skipped,
                     "No longer eligible for this scan.".into(),
@@ -305,12 +333,13 @@ impl Board {
                 .find(|item| item.repo.name == self.active)
                 .cloned()
         });
-        if let Some(item) = interrupted.filter(|item| item.manual == "windows") {
-            self.finish(
-                item,
-                Err("Interrupted. Check the guest before running again.".into()),
-                time,
-            );
+        if let Some(item) = interrupted {
+            let reason = match item.manual.as_str() {
+                "windows" => "Interrupted. Check the guest before running again.",
+                "" => "Automatic job interrupted by worker restart.",
+                _ => "Interrupted. Review the revision again.",
+            };
+            self.finish_attempt(item, Err(reason.into()), time, true);
         }
         self.active.clear();
         self.session.clear();
@@ -332,6 +361,9 @@ impl Board {
             .cloned()
     }
     fn finish(&mut self, item: Item, result: Result<Run>, t: u64) {
+        self.finish_attempt(item, result, t, false);
+    }
+    fn finish_attempt(&mut self, item: Item, result: Result<Run>, t: u64, interrupted: bool) {
         self.active.clear();
         self.running = None;
         let platform = if item.manual == "windows" {
@@ -340,17 +372,28 @@ impl Board {
             HOST
         };
         // Discovery may have removed the project or queued a newer revision.
-        if let Some(row) = self.items.get_mut(&item.repo.id).filter(|row| {
-            row.repo.sha == item.repo.sha
-                && row.manual == item.manual
-                && row.repo.private == item.repo.private
-        }) {
+        if let Some(row) = self
+            .items
+            .get_mut(&item.repo.id)
+            .filter(|row| row.repo == item.repo && row.manual == item.manual)
+        {
             if let Err(e) = &result {
-                if item.attempt < 3 && item.manual != "windows" {
+                if item.attempt < 3
+                    && item.manual != "windows"
+                    && (!interrupted || item.manual.is_empty())
+                {
                     row.attempt += 1;
                     row.retry = t + 30 * 2u64.pow(item.attempt);
                     if self.error.is_empty() {
                         self.error = format!("{} · {e} Retrying shortly.", item.repo.name);
+                    }
+                    if interrupted {
+                        self.record_incomplete(
+                            &item,
+                            Stage::Interrupted,
+                            format!("{e} Retry scheduled."),
+                            t,
+                        );
                     }
                     return;
                 }
@@ -363,6 +406,7 @@ impl Board {
         }
         let (stage, passed, log) = match result {
             Ok(r) => (r.stage, r.passed, r.log),
+            Err(e) if interrupted => (Stage::Interrupted, false, e),
             Err(e) => (Stage::Setup, false, e),
         };
         self.history.insert(
@@ -447,7 +491,24 @@ fn read_board(config: &Config) -> Result<Board> {
             ..Board::default()
         }
     }
+    board.validate_queue()?;
     Ok(board)
+}
+impl Board {
+    fn validate_queue(&self) -> Result<()> {
+        let valid_item = |item: &Item| {
+            item.attempt <= 3 && matches!(item.manual.as_str(), "" | "source" | "linux" | "windows")
+        };
+        if self
+            .items
+            .iter()
+            .any(|(id, item)| id != &item.repo.id || !valid_item(item))
+            || self.running.as_ref().is_some_and(|item| !valid_item(item))
+        {
+            return Err("Invalid queue in board.json. Worker stopped before dispatch.".into());
+        }
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 pub struct Selection {
@@ -720,6 +781,58 @@ mod tests {
     }
 
     #[test]
+    fn partial_save_preserves_queue_and_malformed_state_is_rejected() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let name = "board.json";
+        let mut board = Board::default();
+        board.reconcile(vec![repo("a", "1")], 1);
+        board.reconcile(vec![repo("a", "2")], 2);
+        replace_file(dir, name, |f| {
+            serde_json::to_writer(f, &board).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let result = replace_file(dir, name, |f| {
+            f.write_all(b"{").unwrap();
+            Err(std::io::Error::from(std::io::ErrorKind::StorageFull).to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        let mut restored: Board = load_from(dir, name).unwrap();
+        assert_eq!(restored.ready(3).unwrap().repo.sha, "2");
+        restored.items.get_mut("a").unwrap().attempt = u32::MAX;
+        assert!(restored.validate_queue().is_err());
+        fs::write(dir.join(name), b"{").unwrap();
+        assert!(load_from::<Board>(dir, name).is_err());
+        assert_eq!(fs::read(dir.join(name)).unwrap(), b"{");
+    }
+
+    #[test]
+    fn restart_limits_automatic_retries_and_never_replays_manual_jobs() {
+        for manual in ["", "linux", "source", "windows"] {
+            let mut b = Board::default();
+            b.reconcile(vec![repo("a", "1")], 1);
+            b.reconcile(vec![repo("a", "2")], 2);
+            b.items.get_mut("a").unwrap().manual = manual.into();
+            let mut t = 3;
+            for attempt in 0..=3 {
+                b.start(b.ready(t).unwrap());
+                b.recover(t);
+                assert_eq!(b.history.len(), attempt + 1);
+                assert_eq!(b.history[0].stage, Stage::Interrupted);
+                assert!(!b.history[0].passed);
+                if !manual.is_empty() || attempt == 3 {
+                    break;
+                }
+                t += 30 << attempt;
+                assert!(b.ready(t - 1).is_none());
+            }
+            assert!(b.ready(t + 1000).is_none());
+        }
+    }
+
+    #[test]
     fn restart_retries_then_recovers() {
         let mut b = Board::default();
         b.reconcile(vec![repo("a", "1")], 1);
@@ -798,6 +911,7 @@ mod tests {
         assert!(board.approve(request(), 7).is_err());
         assert!(!board.expire_approvals(904));
         assert!(board.expire_approvals(905));
+        assert_eq!(board.history[0].stage, Stage::Skipped);
         assert!(board.ready(905).is_none());
         board
             .approve(

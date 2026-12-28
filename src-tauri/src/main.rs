@@ -79,6 +79,7 @@ enum Stage {
     Script,
     Adapter,
     Setup,
+    Interrupted,
     Skipped,
     Cancelled,
 }
