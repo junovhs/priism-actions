@@ -1304,6 +1304,268 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
     }
 }
 
+fn workflow_compare_usage() -> &'static str {
+    "Usage: priism-actions --workflow-compare (--local-result <RUN_JSON> | --from-board <STATE_DIR>) (--recorded <GH_JSON> | --gh-run <OWNER/REPO> <RUN_ID>) [--json]"
+}
+
+enum CompareLocalSource {
+    ResultFile(std::path::PathBuf),
+    BoardStateDir(std::path::PathBuf),
+}
+
+enum CompareRecordedSource {
+    File(std::path::PathBuf),
+    GhRun { repo: String, run_id: u64 },
+}
+
+struct WorkflowCompareArgs {
+    local: CompareLocalSource,
+    recorded: CompareRecordedSource,
+    json: bool,
+}
+
+fn parse_workflow_compare_args(args: &[String]) -> Result<WorkflowCompareArgs> {
+    let mut local: Option<CompareLocalSource> = None;
+    let mut recorded: Option<CompareRecordedSource> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--local-result" => {
+                if local.is_some() {
+                    return Err(format!(
+                        "Only one local source flag (--local-result or --from-board) may be specified.\n{}",
+                        workflow_compare_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <RUN_JSON> after --local-result.\n{}",
+                        workflow_compare_usage()
+                    )
+                })?;
+                local = Some(CompareLocalSource::ResultFile(std::path::PathBuf::from(
+                    path,
+                )));
+                i += 2;
+            }
+            "--from-board" => {
+                if local.is_some() {
+                    return Err(format!(
+                        "Only one local source flag (--local-result or --from-board) may be specified.\n{}",
+                        workflow_compare_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <STATE_DIR> after --from-board.\n{}",
+                        workflow_compare_usage()
+                    )
+                })?;
+                local = Some(CompareLocalSource::BoardStateDir(std::path::PathBuf::from(
+                    dir,
+                )));
+                i += 2;
+            }
+            "--recorded" => {
+                if recorded.is_some() {
+                    return Err(format!(
+                        "Only one recorded source flag (--recorded or --gh-run) may be specified.\n{}",
+                        workflow_compare_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <GH_JSON> after --recorded.\n{}",
+                        workflow_compare_usage()
+                    )
+                })?;
+                recorded = Some(CompareRecordedSource::File(std::path::PathBuf::from(path)));
+                i += 2;
+            }
+            "--gh-run" => {
+                if recorded.is_some() {
+                    return Err(format!(
+                        "Only one recorded source flag (--recorded or --gh-run) may be specified.\n{}",
+                        workflow_compare_usage()
+                    ));
+                }
+                let repo = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <OWNER/REPO> after --gh-run.\n{}",
+                        workflow_compare_usage()
+                    )
+                })?;
+                let run_id_raw = args.get(i + 2).ok_or_else(|| {
+                    format!(
+                        "Missing <RUN_ID> after --gh-run <OWNER/REPO>.\n{}",
+                        workflow_compare_usage()
+                    )
+                })?;
+                let run_id = run_id_raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "Invalid <RUN_ID> '{run_id_raw}' for --gh-run.\n{}",
+                        workflow_compare_usage()
+                    )
+                })?;
+                recorded = Some(CompareRecordedSource::GhRun {
+                    repo: repo.clone(),
+                    run_id,
+                });
+                i += 3;
+            }
+            "--json" => {
+                if json {
+                    return Err(format!(
+                        "Duplicate --json flag.\n{}",
+                        workflow_compare_usage()
+                    ));
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}' for --workflow-compare.\n{}",
+                    workflow_compare_usage()
+                ));
+            }
+        }
+    }
+
+    let local = local.ok_or_else(|| {
+        format!(
+            "Missing local source flag (--local-result or --from-board).\n{}",
+            workflow_compare_usage()
+        )
+    })?;
+    let recorded = recorded.ok_or_else(|| {
+        format!(
+            "Missing recorded source flag (--recorded or --gh-run).\n{}",
+            workflow_compare_usage()
+        )
+    })?;
+
+    Ok(WorkflowCompareArgs {
+        local,
+        recorded,
+        json,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct BoardHistoryView {
+    #[serde(default)]
+    history: Vec<RecordWorkflowView>,
+}
+
+#[derive(serde::Deserialize)]
+struct RecordWorkflowView {
+    #[serde(default)]
+    time: u64,
+    #[serde(default)]
+    workflow: Option<workflow::exec::WorkflowRunResult>,
+}
+
+fn load_local_workflow_result(
+    source: &CompareLocalSource,
+) -> Result<workflow::exec::WorkflowRunResult> {
+    match source {
+        CompareLocalSource::ResultFile(path) => {
+            let bytes = std::fs::read(path).map_err(|e| {
+                format!(
+                    "Failed to read local workflow result '{}': {e}",
+                    path.display()
+                )
+            })?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                format!(
+                    "Failed to parse local workflow result '{}': {e}",
+                    path.display()
+                )
+            })
+        }
+        CompareLocalSource::BoardStateDir(dir) => {
+            let board_path = dir.join("board.json");
+            let bytes = std::fs::read(&board_path)
+                .map_err(|e| format!("Failed to read board '{}': {e}", board_path.display()))?;
+            let board: BoardHistoryView = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Failed to parse board '{}': {e}", board_path.display()))?;
+            let mut best: Option<(u64, workflow::exec::WorkflowRunResult)> = None;
+            for record in board.history {
+                let Some(wf) = record.workflow else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(t, _)| record.time > *t) {
+                    best = Some((record.time, wf));
+                }
+            }
+            best.map(|(_, wf)| wf).ok_or_else(|| {
+                format!(
+                    "No workflow run result found in '{}'.",
+                    board_path.display()
+                )
+            })
+        }
+    }
+}
+
+fn load_recorded_gh_run(source: &CompareRecordedSource) -> Result<workflow::parity::RecordedGhRun> {
+    let bytes = match source {
+        CompareRecordedSource::File(path) => std::fs::read(path)
+            .map_err(|e| format!("Failed to read recorded run '{}': {e}", path.display()))?,
+        CompareRecordedSource::GhRun { repo, run_id } => github::view_actions_run(repo, *run_id)?,
+    };
+    workflow::parity::parse_recorded_gh_run(&bytes)
+}
+
+fn run_workflow_compare_cli(args: &[String]) -> i32 {
+    let parsed = match parse_workflow_compare_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let local = match load_local_workflow_result(&parsed.local) {
+        Ok(local) => local,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let recorded = match load_recorded_gh_run(&parsed.recorded) {
+        Ok(recorded) => recorded,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let report = workflow::parity::compare_workflow_run(&local, &recorded);
+
+    if parsed.json {
+        match workflow::parity::format_parity_json(&report) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else {
+        print!("{}", workflow::parity::format_parity_text(&report));
+    }
+
+    if report.parity_passed {
+        0
+    } else {
+        2
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--workflow-plan") {
@@ -1314,6 +1576,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--workflow-run") {
         std::process::exit(run_workflow_run_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--workflow-compare") {
+        std::process::exit(run_workflow_compare_cli(&args[1..]));
     }
     if let Some(r) = runner::cli(&args) {
         if let Err(e) = r {

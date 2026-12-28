@@ -17,11 +17,43 @@ fn command() -> Command {
     Command::new("gh")
 }
 
+const ACTIONS_RUN_JSON_FIELDS: &str =
+    "databaseId,workflowName,event,headSha,headBranch,status,conclusion,createdAt,updatedAt,startedAt,url,jobs";
+
 pub fn api(args: &[&str], timeout: u64) -> Result<Vec<u8>> {
     download(args, timeout, 8 << 20, Vec::new())
 }
 
+pub fn view_actions_run(repo: &str, run_id: u64) -> Result<Vec<u8>> {
+    if !super::valid(repo) {
+        return Err("Invalid repository. Expected owner/repository.".into());
+    }
+    let run_id_str = run_id.to_string();
+    let args = [
+        "run",
+        "view",
+        run_id_str.as_str(),
+        "--repo",
+        repo,
+        "--json",
+        ACTIONS_RUN_JSON_FIELDS,
+    ];
+    run_bounded(&args, 30, 8 << 20, Vec::new())
+}
+
 pub fn download<W: Write + Send + 'static>(
+    args: &[&str],
+    seconds: u64,
+    limit: u64,
+    destination: W,
+) -> Result<W> {
+    let mut full_args = Vec::with_capacity(args.len() + 3);
+    full_args.extend_from_slice(&["api", "--hostname", "github.com"]);
+    full_args.extend_from_slice(args);
+    run_bounded(&full_args, seconds, limit, destination)
+}
+
+fn run_bounded<W: Write + Send + 'static>(
     args: &[&str],
     seconds: u64,
     limit: u64,
@@ -34,7 +66,6 @@ pub fn download<W: Write + Send + 'static>(
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW for background calls.
     }
     let mut child = cmd
-        .args(["api", "--hostname", "github.com"])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
