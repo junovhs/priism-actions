@@ -74,8 +74,11 @@ impl StepRunner for LinuxStepRunner {
             .map_err(|e| format!("Failed to create disposable job temp dir: {e}"))?;
         let work_dir = job_tmp.path().join("work");
         let venv_dir = job_tmp.path().join("venv");
+        let hosts_file = job_tmp.path().join("hosts");
         ensure_private_dir(&work_dir)?;
         ensure_private_dir(&venv_dir)?;
+        fs::write(&hosts_file, "127.0.0.1 localhost\n::1 localhost\n")
+            .map_err(|e| format!("Failed to write synthetic /etc/hosts: {e}"))?;
 
         materialize_snapshot(req, &work_dir)?;
 
@@ -143,6 +146,7 @@ impl StepRunner for LinuxStepRunner {
             _job_tmp: job_tmp,
             work_dir,
             venv_dir,
+            hosts_file,
             cache,
             limits: effective_limits.clone(),
             python_tool,
@@ -158,6 +162,7 @@ struct LinuxJobSession {
     _job_tmp: TempDir,
     work_dir: PathBuf,
     venv_dir: PathBuf,
+    hosts_file: PathBuf,
     cache: JobCacheLayout,
     limits: ResourceLimits,
     python_tool: Option<ResolvedTool>,
@@ -215,7 +220,7 @@ impl LinuxJobSession {
         let path_env = format!("{tool_bin_dir}:/usr/bin:/bin");
         let step_limits = self.step_limits(remaining_timeout_secs);
 
-        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env);
+        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file);
         if !tool.is_system_usr {
             cmd.arg("--ro-bind").arg(&tool.root_dir).arg(tool_mount);
         }
@@ -313,7 +318,7 @@ impl LinuxJobSession {
         let path_env = path_parts.join(":");
 
         let step_limits = self.step_limits(remaining_timeout_secs);
-        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env);
+        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file);
 
         // Apply job env then step env, refusing overrides of isolation-critical vars.
         for (k, v) in job.env.iter().chain(step.env.iter()) {
@@ -472,7 +477,11 @@ fn sandbox_tool_paths(
 }
 
 #[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
-fn build_offline_sandbox_cmd(limits: &ResourceLimits, path_env: &str) -> Command {
+fn build_offline_sandbox_cmd(
+    limits: &ResourceLimits,
+    path_env: &str,
+    hosts_file: &Path,
+) -> Command {
     let mut cmd = Command::new("systemd-run");
     if std::env::args().nth(1).as_deref() == Some("--worker") {
         cmd.args(["-p", "PartOf=priism-actions.service"]);
@@ -535,6 +544,7 @@ fn build_offline_sandbox_cmd(limits: &ResourceLimits, path_env: &str) -> Command
         "--tmpfs",
         "/tmp",
     ]);
+    cmd.arg("--ro-bind").arg(hosts_file).arg("/etc/hosts");
     cmd
 }
 
@@ -760,44 +770,87 @@ fn materialize_snapshot(req: &SnapshotRequest, dest: &Path) -> Result<(), String
 
 #[allow(dead_code)] // Deferred to ISS-17 Task 2/3.
 fn materialize_git_archive(repo_path: &str, revision: &str, dest: &Path) -> Result<(), String> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo_path)
-        .arg("--no-optional-locks")
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .args(["archive", "--format=tar", revision])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch git archive: {e}"))?;
+    let canonical_repo = fs::canonicalize(repo_path)
+        .map_err(|e| format!("Failed to resolve git repository '{repo_path}': {e}"))?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture git archive stdout.".to_owned())?;
-    let unpack_res = unpack_tar_bounded(stdout, dest, MAX_ARCHIVE_EXPANDED_BYTES);
+    let git_env = |cmd: &mut Command| {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting for git archive: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        return Err(if detail.is_empty() {
-            format!("git archive failed with status {}", output.status)
-        } else {
-            format!("git archive failed: {detail}")
-        });
+    let run_git = |cwd: &Path, args: &[&str], label: &str| -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(cwd)
+            .arg("--no-optional-locks")
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("core.hooksPath=/dev/null")
+            .args(args)
+            .stdin(Stdio::null());
+        git_env(&mut cmd);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to launch {label}: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("{label} failed with status {}", output.status)
+            } else {
+                format!("{label} failed: {detail}")
+            });
+        }
+        Ok(output.stdout)
+    };
+
+    let rev_spec = format!("{revision}^{{commit}}");
+    let sha_bytes = run_git(
+        &canonical_repo,
+        &["rev-parse", "--verify", &rev_spec],
+        "git rev-parse",
+    )?;
+    let sha = String::from_utf8_lossy(&sha_bytes).trim().to_owned();
+    if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Resolved git commit SHA '{sha}' for revision '{revision}' is invalid."
+        ));
     }
-    unpack_res
+
+    run_git(dest, &["init", "-q"], "git init")?;
+    let hooks_dir = dest.join(".git/hooks");
+    if hooks_dir.exists() {
+        let _ = fs::remove_dir_all(&hooks_dir);
+    }
+
+    let repo_arg = canonical_repo.to_string_lossy().into_owned();
+    run_git(
+        dest,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--depth=1",
+            "--no-recurse-submodules",
+            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            &repo_arg,
+            &sha,
+        ],
+        "git fetch",
+    )?;
+    run_git(
+        dest,
+        &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+        "git checkout",
+    )?;
+
+    Ok(())
 }
 
 #[allow(dead_code)] // Deferred to ISS-17 Task 2/3.

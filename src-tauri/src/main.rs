@@ -945,6 +945,361 @@ fn run_workflow_prep_cli(args: &[String]) -> i32 {
     }
 }
 
+fn workflow_run_usage() -> &'static str {
+    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--approve] [--allow-network] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
+}
+
+struct WorkflowRunArgs {
+    request: workflow::snapshot::SnapshotRequest,
+    repo_path: String,
+    revision: String,
+    workflow_path: String,
+    approve: bool,
+    allow_network: bool,
+    state_dir: Option<std::path::PathBuf>,
+    cache_dir: Option<std::path::PathBuf>,
+    limits: workflow::limits::ResourceLimits,
+    json: bool,
+}
+
+fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
+    let mut repo_rev: Option<(String, String)> = None;
+    let mut workflow_path: Option<String> = None;
+    let mut approve = false;
+    let mut allow_network = false;
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut cache_dir: Option<std::path::PathBuf> = None;
+    let mut limits = workflow::limits::ResourceLimits::workflow_default();
+    let mut seen_cpu = false;
+    let mut seen_mem = false;
+    let mut seen_timeout = false;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--git" => {
+                if repo_rev.is_some() {
+                    return Err(format!("Duplicate --git flag.\n{}", workflow_run_usage()));
+                }
+                let repo = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <REPO> after --git.\n{}", workflow_run_usage())
+                })?;
+                let rev = args.get(i + 2).ok_or_else(|| {
+                    format!(
+                        "Missing <REV> after --git <REPO>.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                repo_rev = Some((repo.clone(), rev.clone()));
+                i += 3;
+            }
+            "--workflow" => {
+                if workflow_path.is_some() {
+                    return Err(format!(
+                        "Duplicate --workflow flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <PATH> after --workflow.\n{}", workflow_run_usage())
+                })?;
+                workflow_path = Some(path.clone());
+                i += 2;
+            }
+            "--approve" => {
+                if approve {
+                    return Err(format!(
+                        "Duplicate --approve flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                approve = true;
+                i += 1;
+            }
+            "--allow-network" => {
+                if allow_network {
+                    return Err(format!(
+                        "Duplicate --allow-network flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                allow_network = true;
+                i += 1;
+            }
+            "--state-dir" => {
+                if state_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --state-dir flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <DIR> after --state-dir.\n{}", workflow_run_usage())
+                })?;
+                state_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--cache-dir" => {
+                if cache_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --cache-dir flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <DIR> after --cache-dir.\n{}", workflow_run_usage())
+                })?;
+                cache_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--cpu" => {
+                if seen_cpu {
+                    return Err(format!("Duplicate --cpu flag.\n{}", workflow_run_usage()));
+                }
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("Missing <N> after --cpu.\n{}", workflow_run_usage()))?;
+                limits.cpu_cores = raw.parse::<u32>().map_err(|_| {
+                    format!("Invalid --cpu value '{raw}'.\n{}", workflow_run_usage())
+                })?;
+                seen_cpu = true;
+                i += 2;
+            }
+            "--memory-mib" => {
+                if seen_mem {
+                    return Err(format!(
+                        "Duplicate --memory-mib flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <M> after --memory-mib.\n{}", workflow_run_usage())
+                })?;
+                limits.memory_mib = raw.parse::<u32>().map_err(|_| {
+                    format!(
+                        "Invalid --memory-mib value '{raw}'.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                seen_mem = true;
+                i += 2;
+            }
+            "--timeout-secs" => {
+                if seen_timeout {
+                    return Err(format!(
+                        "Duplicate --timeout-secs flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <S> after --timeout-secs.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                limits.timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "Invalid --timeout-secs value '{raw}'.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                seen_timeout = true;
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    return Err(format!("Duplicate --json flag.\n{}", workflow_run_usage()));
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}' for --workflow-run.\n{}",
+                    workflow_run_usage()
+                ));
+            }
+        }
+    }
+
+    limits.validate()?;
+
+    let (repo_path, revision) = repo_rev
+        .ok_or_else(|| format!("Missing --git <REPO> <REV> flag.\n{}", workflow_run_usage()))?;
+    let workflow_path =
+        workflow_path.unwrap_or_else(|| workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned());
+    let request = workflow::snapshot::SnapshotRequest::GitCommit {
+        repo_path: repo_path.clone(),
+        revision: revision.clone(),
+        workflow_path: workflow_path.clone(),
+    };
+
+    Ok(WorkflowRunArgs {
+        request,
+        repo_path,
+        revision,
+        workflow_path,
+        approve,
+        allow_network,
+        state_dir,
+        cache_dir,
+        limits,
+        json,
+    })
+}
+
+fn run_workflow_run_cli(args: &[String]) -> i32 {
+    let parsed = match parse_workflow_run_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let plan = match workflow::plan_from_snapshot(&parsed.request) {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if !plan.launchable {
+        let rendered = if parsed.json {
+            match workflow::render::format_plan_json(&plan) {
+                Ok(out) => out,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 1;
+                }
+            }
+        } else {
+            workflow::render::format_plan_text(&plan)
+        };
+        if parsed.json {
+            println!("{rendered}");
+        } else {
+            print!("{rendered}");
+        }
+        return 2;
+    }
+
+    if let Some(dir) = &parsed.state_dir {
+        std::env::set_var("PRIISM_STATE_DIR", dir);
+    }
+
+    let slot = match runner::job_slot() {
+        Ok(Some(slot)) => slot,
+        Ok(None) => {
+            eprintln!("Another job is running. Wait for it to finish.");
+            return 2;
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let mut config: runner::Config = match runner::load("config.json") {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+    config.limits = Some(parsed.limits.clone());
+
+    let mut board = match runner::read_board(&config) {
+        Ok(b) => b,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let timestamp = runner::now();
+    let snapshot = runner::LocalSnapshotRef {
+        repo_path: parsed.repo_path,
+        revision: parsed.revision,
+        workflow_path: parsed.workflow_path,
+        cache_dir: parsed
+            .cache_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        allow_network_prep: parsed.allow_network,
+        limits: Some(parsed.limits),
+    };
+
+    let repo = match board.enqueue_local_snapshot(snapshot, timestamp) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if parsed.approve {
+        if board.session.is_empty() {
+            board.session = format!("cli-{}-{timestamp}", std::process::id());
+        }
+        let session = board.session.clone();
+        if let Err(msg) = board.approve_local_snapshot(&session, &repo, timestamp, timestamp) {
+            eprintln!("{msg}");
+            return 2;
+        }
+    }
+
+    if let Err(msg) = runner::save("board.json", &board) {
+        eprintln!("{msg}");
+        return 1;
+    }
+    drop(slot);
+
+    let record = match runner::worker::run_one_ready_job(&config) {
+        Ok(Some(rec)) => rec,
+        Ok(None) => {
+            eprintln!("No ready workflow job found after enqueue.");
+            return 1;
+        }
+        Err(msg) => {
+            eprintln!("{msg}");
+            return if msg.contains("Another job is running") {
+                2
+            } else {
+                1
+            };
+        }
+    };
+
+    if parsed.json {
+        let rendered = if let Some(wf) = &record.workflow {
+            workflow::exec::format_run_json(wf)
+        } else {
+            serde_json::to_string_pretty(&record)
+                .map_err(|e| format!("Failed to serialize run record: {e}"))
+        };
+        match rendered {
+            Ok(out) => println!("{out}"),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else if let Some(wf) = &record.workflow {
+        print!("{}", workflow::exec::format_run_text(wf));
+    } else {
+        println!("{}", record.log);
+    }
+
+    if record.passed {
+        0
+    } else {
+        2
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--workflow-plan") {
@@ -952,6 +1307,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--workflow-prep") {
         std::process::exit(run_workflow_prep_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--workflow-run") {
+        std::process::exit(run_workflow_run_cli(&args[1..]));
     }
     if let Some(r) = runner::cli(&args) {
         if let Err(e) = r {
