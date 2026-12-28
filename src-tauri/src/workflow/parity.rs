@@ -902,6 +902,7 @@ mod tests {
             failure_kind,
             elapsed_ms,
             resolved_tools: Vec::new(),
+            artifacts: Vec::new(),
             steps,
         }
     }
@@ -934,6 +935,7 @@ mod tests {
             passed,
             failure_kind,
             elapsed_ms,
+            artifacts: Vec::new(),
             jobs,
         }
     }

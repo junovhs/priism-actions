@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod exec_linux;
+pub mod hosts;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(target_os = "linux"))]
@@ -630,6 +631,15 @@ mod tests {
                         is_system_usr: false,
                     })
                 }
+                ToolKind::Rust => Ok(ResolvedTool {
+                    kind,
+                    requested: requested.to_owned(),
+                    resolved_version: "1.90.0".to_owned(),
+                    root_dir: PathBuf::from("/opt/fake-rust"),
+                    executable_rel: PathBuf::from("bin/rustc"),
+                    package_manager_rel: Some(PathBuf::from("bin/cargo")),
+                    is_system_usr: false,
+                }),
             }
         }
     }

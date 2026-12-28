@@ -1,6 +1,8 @@
 //! OS-independent workflow execution engine, structured step/job result schema,
 //! and human/JSON formatters.
 
+use crate::isolation::hosts::{HostDispatch, HostRegistry};
+use crate::workflow::artifacts::ArtifactRecord;
 use crate::workflow::browser::BrowserProfileConfig;
 use crate::workflow::events::{topo_sort_jobs, EventKind, JobDecision, WorkflowEvent};
 use crate::workflow::expr::{parse_condition_expr, ExprContext};
@@ -72,6 +74,8 @@ pub struct JobRunResult {
     pub failure_kind: Option<FailureKind>,
     pub elapsed_ms: u64,
     pub resolved_tools: Vec<ResolvedToolSummary>,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactRecord>,
     pub steps: Vec<StepRunResult>,
 }
 
@@ -85,6 +89,8 @@ pub struct WorkflowRunResult {
     pub passed: bool,
     pub failure_kind: Option<FailureKind>,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactRecord>,
     pub jobs: Vec<JobRunResult>,
 }
 
@@ -95,6 +101,8 @@ pub struct ExecOptions {
     pub cache_root: PathBuf,
     pub selected_jobs: Option<Vec<String>>,
     pub browser: BrowserProfileConfig,
+    pub artifacts_dir: Option<PathBuf>,
+    pub host_registry: HostRegistry,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +117,10 @@ pub struct StepOutcome {
 
 pub trait JobSession {
     fn resolved_tools(&self) -> Vec<ResolvedToolSummary>;
+
+    fn artifacts(&self) -> Vec<ArtifactRecord> {
+        Vec::new()
+    }
 
     fn run_step(
         &mut self,
@@ -135,6 +147,9 @@ pub fn step_kind_label(kind: &StepKind) -> &'static str {
         StepKind::Checkout(_) => "checkout",
         StepKind::SetupPython(_) => "setup_python",
         StepKind::SetupNode(_) => "setup_node",
+        StepKind::SetupRust(_) => "setup_rust",
+        StepKind::UploadArtifact(_) => "upload_artifact",
+        StepKind::DownloadArtifact(_) => "download_artifact",
         StepKind::Run(_) => "run",
         StepKind::UnsupportedAction { .. } => "unsupported_action",
     }
@@ -145,6 +160,9 @@ pub fn step_command_value(kind: &StepKind) -> Option<String> {
         StepKind::Checkout(s) => Some(s.action.raw.clone()),
         StepKind::SetupPython(s) => Some(s.action.raw.clone()),
         StepKind::SetupNode(s) => Some(s.action.raw.clone()),
+        StepKind::SetupRust(s) => Some(s.action.raw.clone()),
+        StepKind::UploadArtifact(s) => Some(s.action.raw.clone()),
+        StepKind::DownloadArtifact(s) => Some(s.action.raw.clone()),
         StepKind::Run(s) => Some(s.command.clone()),
         StepKind::UnsupportedAction { uses, .. } => Some(uses.clone()),
     }
@@ -173,6 +191,9 @@ pub fn canonical_step_label(step: &StepPlan) -> String {
         StepKind::Checkout(c) => format!("Run {}", c.action.raw),
         StepKind::SetupPython(p) => format!("Run {}", p.action.raw),
         StepKind::SetupNode(n) => format!("Run {}", n.action.raw),
+        StepKind::SetupRust(r) => format!("Run {}", r.action.raw),
+        StepKind::UploadArtifact(u) => format!("Run {}", u.action.raw),
+        StepKind::DownloadArtifact(d) => format!("Run {}", d.action.raw),
         StepKind::UnsupportedAction { uses, .. } => format!("Run {uses}"),
     }
 }
@@ -246,6 +267,7 @@ fn make_skipped_job(job: &JobPlan) -> JobRunResult {
         failure_kind: None,
         elapsed_ms: 0,
         resolved_tools: Vec::new(),
+        artifacts: Vec::new(),
         steps: job.steps.iter().map(make_skipped_step).collect(),
     }
 }
@@ -481,6 +503,7 @@ fn make_job_runner_error(
         failure_kind: Some(FailureKind::Runner),
         elapsed_ms,
         resolved_tools,
+        artifacts: Vec::new(),
         steps,
     }
 }
@@ -579,6 +602,7 @@ fn validate_selected_jobs<'a>(
             failure_kind: Some(FailureKind::Runner),
             elapsed_ms: 0,
             resolved_tools: Vec::new(),
+            artifacts: Vec::new(),
             steps: vec![StepRunResult {
                 index: 0,
                 id: None,
@@ -622,6 +646,7 @@ pub fn execute_workflow_plan_for_event(
                     passed: false,
                     failure_kind: Some(FailureKind::Runner),
                     elapsed_ms: workflow_start.elapsed().as_millis() as u64,
+                    artifacts: Vec::new(),
                     jobs: refused_results,
                 };
             }
@@ -629,9 +654,32 @@ pub fn execute_workflow_plan_for_event(
         None => None,
     };
 
+    // Provision a run-scoped temp artifact store if the caller did not pass --artifacts-dir,
+    // so cross-job upload-artifact -> needs: -> download-artifact works out of the box.
+    let _ephemeral_artifacts = if options.artifacts_dir.is_none() {
+        tempfile::Builder::new()
+            .prefix("priism-artifacts-")
+            .tempdir()
+            .ok()
+    } else {
+        None
+    };
+    let effective_options = if options.artifacts_dir.is_some() {
+        options.clone()
+    } else if let Some(ref tmp) = _ephemeral_artifacts {
+        let mut opts = options.clone();
+        opts.artifacts_dir = Some(tmp.path().to_path_buf());
+        opts
+    } else {
+        options.clone()
+    };
+
+    let mut workflow_artifacts = Vec::new();
+
     match topo_sort_jobs(&plan.jobs) {
         Ok(order) => {
             let mut needs_results: BTreeMap<String, String> = BTreeMap::new();
+            let mut failed_matrix_groups: BTreeSet<String> = BTreeSet::new();
             for idx in order {
                 let job = &plan.jobs[idx];
                 if let Some(selected) = selected_set.as_ref() {
@@ -639,6 +687,16 @@ pub fn execute_workflow_plan_for_event(
                         needs_results.insert(job.id.clone(), "skipped".to_owned());
                         job_results.push(make_skipped_job(job));
                         continue;
+                    }
+                }
+                let fail_fast = job.strategy.as_ref().map_or(true, |s| s.fail_fast);
+                if fail_fast {
+                    if let Some(ref template_id) = job.template_job_id {
+                        if failed_matrix_groups.contains(template_id) {
+                            needs_results.insert(job.id.clone(), "skipped".to_owned());
+                            job_results.push(make_skipped_job(job));
+                            continue;
+                        }
                     }
                 }
                 let (will_run, _reason) = evaluate_job_condition(plan, job, event, &needs_results);
@@ -650,12 +708,23 @@ pub fn execute_workflow_plan_for_event(
                         scope,
                         event,
                         &needs_results,
-                        options,
+                        &effective_options,
                         runner,
                     )
                 } else {
                     make_skipped_job(job)
                 };
+                if fail_fast
+                    && matches!(
+                        job_result.status,
+                        JobStatus::Failed | JobStatus::RunnerError
+                    )
+                {
+                    if let Some(ref template_id) = job.template_job_id {
+                        failed_matrix_groups.insert(template_id.clone());
+                    }
+                }
+                workflow_artifacts.extend(job_result.artifacts.iter().cloned());
                 needs_results.insert(
                     job.id.clone(),
                     job_status_to_result(job_result.status).to_owned(),
@@ -699,6 +768,7 @@ pub fn execute_workflow_plan_for_event(
         passed,
         failure_kind,
         elapsed_ms: workflow_start.elapsed().as_millis() as u64,
+        artifacts: workflow_artifacts,
         jobs: job_results,
     }
 }
@@ -733,6 +803,36 @@ fn execute_single_job(
             format!("Job '{}' is not launchable.", job.id),
             Vec::new(),
         );
+    }
+
+    match options.host_registry.dispatch(job.runner.host_os) {
+        HostDispatch::LocalNative => {}
+        HostDispatch::RemoteAdapter(adapter_path) => {
+            if !adapter_path.is_file() {
+                return make_job_runner_error(
+                    job,
+                    job_start.elapsed().as_millis() as u64,
+                    format!(
+                        "Configured host adapter for '{}' was not found at '{}'.",
+                        HostRegistry::os_key(job.runner.host_os),
+                        adapter_path.display()
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        HostDispatch::MissingHost { required, local } => {
+            return make_job_runner_error(
+                job,
+                job_start.elapsed().as_millis() as u64,
+                format!(
+                    "Required host OS '{}' is unavailable on this machine (local: '{}').",
+                    HostRegistry::os_key(required),
+                    HostRegistry::os_key(local),
+                ),
+                Vec::new(),
+            );
+        }
     }
 
     let mut session = match runner.open_job(plan, job, req, scope, &effective_limits, options) {
@@ -860,6 +960,7 @@ fn execute_single_job(
     }
 
     let resolved_tools = session.resolved_tools();
+    let artifacts = session.artifacts();
     JobRunResult {
         job_id: job.id.clone(),
         job_name: job.name.clone(),
@@ -867,6 +968,7 @@ fn execute_single_job(
         failure_kind: job_failure_kind,
         elapsed_ms: job_start.elapsed().as_millis() as u64,
         resolved_tools,
+        artifacts,
         steps,
     }
 }
@@ -911,6 +1013,15 @@ pub fn format_run_text(result: &WorkflowRunResult) -> String {
                 .map(|t| format!("{:?} {} ({})", t.kind, t.resolved_version, t.requested))
                 .collect();
             out.push_str(&format!("  Tools: {}\n", tools.join(", ")));
+        }
+        for artifact in &job.artifacts {
+            let short_sha = &artifact.manifest_sha256[..artifact.manifest_sha256.len().min(12)];
+            out.push_str(&format!(
+                "  Artifact: {} ({} files, {} bytes, sha256={short_sha})\n",
+                artifact.name,
+                artifact.files.len(),
+                artifact.total_bytes,
+            ));
         }
         for step in &job.steps {
             let step_label = step
@@ -979,6 +1090,8 @@ mod tests {
             cache_root: PathBuf::from("/tmp/fake-cache"),
             selected_jobs: None,
             browser: BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: HostRegistry::default(),
         }
     }
 
@@ -1768,5 +1881,248 @@ jobs:
             .jobs
             .iter()
             .any(|j| j.job_id == "no_such_job" && j.status == JobStatus::RunnerError));
+    }
+
+    #[test]
+    fn three_os_matrix_all_pass_with_configured_adapters() {
+        let dir = tempfile::tempdir().unwrap();
+        let win_adapter = dir.path().join("win-adapter");
+        let mac_adapter = dir.path().join("mac-adapter");
+        std::fs::write(&win_adapter, "fake").unwrap();
+        std::fs::write(&mac_adapter, "fake").unwrap();
+
+        let yaml = r#"
+name: CrossOsMatrix
+on: push
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo ok
+"#;
+        let plan = parse_fixture(yaml);
+        assert_eq!(plan.jobs.len(), 3);
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes: BTreeMap::new(),
+        };
+
+        let mut adapters = BTreeMap::new();
+        adapters.insert("windows".to_owned(), win_adapter);
+        adapters.insert("macos".to_owned(), mac_adapter);
+
+        let mut opts = default_opts();
+        opts.host_registry = HostRegistry::with_local_os(HostOs::Linux, adapters);
+
+        let res = execute_workflow_plan(&plan, &fake_req(), "test/3os", &opts, &runner);
+        assert!(
+            res.passed,
+            "expected 3-OS pass, got:\n{}",
+            format_run_text(&res)
+        );
+        assert_eq!(opened.borrow().len(), 3);
+        assert!(res.jobs.iter().all(|j| j.status == JobStatus::Passed));
+    }
+
+    #[test]
+    fn three_os_matrix_missing_windows_and_macos_reports_honest_runner_error_while_linux_passes() {
+        let yaml = r#"
+name: CrossOsMissing
+on: push
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: echo step1
+      - run: echo step2
+"#;
+        let plan = parse_fixture(yaml);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes: BTreeMap::new(),
+        };
+
+        let mut opts = default_opts();
+        opts.host_registry = HostRegistry::with_local_os(HostOs::Linux, BTreeMap::new());
+
+        let res = execute_workflow_plan(&plan, &fake_req(), "test/missing-host", &opts, &runner);
+        assert!(!res.passed);
+        assert_eq!(res.failure_kind, Some(FailureKind::Runner));
+        assert_eq!(opened.borrow().len(), 1, "only Linux job should launch");
+
+        let linux_job = res
+            .jobs
+            .iter()
+            .find(|j| j.job_id.contains("ubuntu"))
+            .unwrap();
+        let win_job = res
+            .jobs
+            .iter()
+            .find(|j| j.job_id.contains("windows"))
+            .unwrap();
+        let mac_job = res
+            .jobs
+            .iter()
+            .find(|j| j.job_id.contains("macos"))
+            .unwrap();
+
+        assert_eq!(linux_job.status, JobStatus::Passed);
+        for (label, job) in [("windows", win_job), ("macos", mac_job)] {
+            assert_eq!(job.status, JobStatus::RunnerError);
+            assert_eq!(job.failure_kind, Some(FailureKind::Runner));
+            assert_eq!(job.steps[0].status, StepStatus::RunnerError);
+            assert_eq!(
+                job.steps[0].output,
+                format!(
+                    "Required host OS '{label}' is unavailable on this machine (local: 'linux')."
+                )
+            );
+            assert_eq!(job.steps[1].status, StepStatus::Skipped);
+        }
+    }
+
+    #[test]
+    fn matrix_fail_fast_true_skips_remaining_siblings_and_false_runs_all() {
+        let make_yaml = |fail_fast: bool| {
+            format!(
+                r#"
+name: FailFast
+on: push
+jobs:
+  check:
+    strategy:
+      fail-fast: {fail_fast}
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{{{ matrix.os }}}}
+    steps:
+      - run: echo ok
+"#
+            )
+        };
+
+        let opened_ff = Rc::new(RefCell::new(Vec::new()));
+        let ran_ff = Rc::new(RefCell::new(Vec::new()));
+        let runner_ff = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened_ff),
+            ran_steps: Rc::clone(&ran_ff),
+            step_outcomes: BTreeMap::new(),
+        };
+        let mut opts = default_opts();
+        opts.host_registry = HostRegistry::with_local_os(HostOs::Linux, BTreeMap::new());
+
+        let plan_ff = parse_fixture(&make_yaml(true));
+        let res_ff = execute_workflow_plan(&plan_ff, &fake_req(), "test/ff", &opts, &runner_ff);
+        assert!(!res_ff.passed);
+        assert_eq!(res_ff.failure_kind, Some(FailureKind::Runner));
+        // Order from matrix is deterministic; once the first missing host fails, remaining unstarted sibling is Skipped.
+        assert_eq!(
+            res_ff
+                .jobs
+                .iter()
+                .filter(|j| j.status == JobStatus::Skipped)
+                .count(),
+            1,
+            "fail-fast: true must skip remaining unstarted sibling: {:?}",
+            res_ff
+                .jobs
+                .iter()
+                .map(|j| (&j.job_id, j.status))
+                .collect::<Vec<_>>()
+        );
+
+        let opened_no_ff = Rc::new(RefCell::new(Vec::new()));
+        let ran_no_ff = Rc::new(RefCell::new(Vec::new()));
+        let runner_no_ff = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened_no_ff),
+            ran_steps: Rc::clone(&ran_no_ff),
+            step_outcomes: BTreeMap::new(),
+        };
+        let plan_no_ff = parse_fixture(&make_yaml(false));
+        let res_no_ff =
+            execute_workflow_plan(&plan_no_ff, &fake_req(), "test/no-ff", &opts, &runner_no_ff);
+        assert!(!res_no_ff.passed);
+        assert_eq!(
+            res_no_ff
+                .jobs
+                .iter()
+                .filter(|j| j.status == JobStatus::Skipped)
+                .count(),
+            0,
+            "fail-fast: false must run every sibling independently"
+        );
+        assert_eq!(
+            res_no_ff
+                .jobs
+                .iter()
+                .filter(|j| j.status == JobStatus::RunnerError)
+                .count(),
+            2
+        );
+        assert_eq!(
+            res_no_ff
+                .jobs
+                .iter()
+                .filter(|j| j.status == JobStatus::Passed)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn format_run_text_includes_artifact_summary() {
+        use crate::workflow::artifacts::ArtifactFileDigest;
+
+        let record = ArtifactRecord {
+            name: "dist-linux".to_owned(),
+            job_id: "build".to_owned(),
+            host_os: HostOs::Linux,
+            files: vec![ArtifactFileDigest {
+                relative_path: "dist/app".to_owned(),
+                size_bytes: 42,
+                sha256: "abcdef0123456789".to_owned(),
+            }],
+            total_bytes: 42,
+            manifest_sha256: "1234567890abcdef1234567890abcdef".to_owned(),
+        };
+        let result = WorkflowRunResult {
+            schema_version: WORKFLOW_RUN_SCHEMA_VERSION,
+            workflow_name: Some("CI".to_owned()),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+            workflow_sha256: "0000".to_owned(),
+            revision: "abcd".to_owned(),
+            passed: true,
+            failure_kind: None,
+            elapsed_ms: 10,
+            artifacts: vec![record.clone()],
+            jobs: vec![JobRunResult {
+                job_id: "build".to_owned(),
+                job_name: Some("Build".to_owned()),
+                status: JobStatus::Passed,
+                failure_kind: None,
+                elapsed_ms: 10,
+                resolved_tools: Vec::new(),
+                artifacts: vec![record],
+                steps: Vec::new(),
+            }],
+        };
+
+        let text = format_run_text(&result);
+        assert!(text.contains("Artifact: dist-linux (1 files, 42 bytes, sha256=1234567890ab)"));
     }
 }

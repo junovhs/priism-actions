@@ -6,6 +6,7 @@ use super::{
     default_backend, ensure_private_dir, prepare_workflow_jobs, JobCacheLayout, JobPrepStatus,
     PrepPolicy,
 };
+use crate::workflow::artifacts::{ArtifactRecord, ArtifactStore};
 use crate::workflow::browser::{resolve_browser_runtime, ResolvedBrowserRuntime};
 use crate::workflow::exec::{
     truncate_output_tail, ExecOptions, FailureKind, JobSession, ResolvedToolSummary, StepOutcome,
@@ -29,6 +30,7 @@ use tempfile::TempDir;
 
 const PYTHON_MOUNT: &str = "/opt/priism/python";
 const NODE_MOUNT: &str = "/opt/priism/node";
+const RUST_MOUNT: &str = "/opt/priism/rust";
 const PLAYWRIGHT_MOUNT: &str = "/opt/priism/playwright";
 const BROWSER_MIN_TASKS_MAX: u32 = 512;
 
@@ -67,6 +69,10 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "PLAYWRIGHT_BROWSERS_PATH",
     "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
     "LD_LIBRARY_PATH",
+    "CARGO_HOME",
+    "CARGO_TARGET_DIR",
+    "CARGO_NET_OFFLINE",
+    "RUSTUP_HOME",
 ];
 
 pub struct LinuxStepRunner;
@@ -81,6 +87,19 @@ impl StepRunner for LinuxStepRunner {
         effective_limits: &ResourceLimits,
         options: &ExecOptions,
     ) -> Result<Box<dyn JobSession>, String> {
+        if job.runner.host_os != crate::workflow::HostOs::Linux {
+            let os_name = match job.runner.host_os {
+                crate::workflow::HostOs::Windows => "windows",
+                crate::workflow::HostOs::Macos => "macos",
+                crate::workflow::HostOs::Unsupported => "unsupported",
+                crate::workflow::HostOs::Linux => unreachable!(),
+            };
+            return Err(format!(
+                "LinuxStepRunner cannot execute '{os_name}' job '{}' locally; remote host-adapter execution for '{os_name}' is not implemented on this host.",
+                job.id
+            ));
+        }
+
         let browser_runtime = if options.browser.enabled {
             Some(resolve_browser_runtime(&options.browser)?)
         } else {
@@ -94,10 +113,14 @@ impl StepRunner for LinuxStepRunner {
         let work_dir = job_tmp.path().join("work");
         let venv_dir = job_tmp.path().join("venv");
         let runner_temp_dir = job_tmp.path().join("runner-temp");
+        let cargo_target_dir = job_tmp.path().join("cargo-target");
+        let cargo_home_dir = job_tmp.path().join("cargo-home");
         let hosts_file = job_tmp.path().join("hosts");
         ensure_private_dir(&work_dir)?;
         ensure_private_dir(&venv_dir)?;
         ensure_private_dir(&runner_temp_dir)?;
+        ensure_private_dir(&cargo_target_dir)?;
+        ensure_private_dir(&cargo_home_dir)?;
         fs::write(&hosts_file, "127.0.0.1 localhost\n::1 localhost\n")
             .map_err(|e| format!("Failed to write synthetic /etc/hosts: {e}"))?;
 
@@ -137,6 +160,7 @@ impl StepRunner for LinuxStepRunner {
 
         let mut python_tool: Option<ResolvedTool> = None;
         let mut node_tool: Option<ResolvedTool> = None;
+        let mut rust_tool: Option<ResolvedTool> = None;
         let mut resolved_tools = Vec::new();
 
         for setup in &job.tool_setups {
@@ -159,21 +183,40 @@ impl StepRunner for LinuxStepRunner {
                     });
                     node_tool = Some(tool);
                 }
+                ToolSetupSpec::Rust(spec) if rust_tool.is_none() => {
+                    let tool = resolver.resolve(ToolKind::Rust, &spec.toolchain)?;
+                    resolved_tools.push(ResolvedToolSummary {
+                        kind: ToolKind::Rust,
+                        requested: tool.requested.clone(),
+                        resolved_version: tool.resolved_version.clone(),
+                    });
+                    rust_tool = Some(tool);
+                }
                 _ => {}
             }
         }
+
+        let artifacts_store = match options.artifacts_dir.as_ref() {
+            Some(dir) => Some(ArtifactStore::new(dir.clone())?),
+            None => None,
+        };
 
         Ok(Box::new(LinuxJobSession {
             _job_tmp: job_tmp,
             work_dir,
             venv_dir,
             runner_temp_dir,
+            cargo_target_dir,
+            cargo_home_dir,
             hosts_file,
             cache,
             limits: effective_limits.clone(),
             python_tool,
             node_tool,
+            rust_tool,
             browser_runtime,
+            artifacts_store,
+            uploaded_artifacts: Vec::new(),
             resolved_tools,
             venv_ready: false,
         }))
@@ -185,12 +228,17 @@ struct LinuxJobSession {
     work_dir: PathBuf,
     venv_dir: PathBuf,
     runner_temp_dir: PathBuf,
+    cargo_target_dir: PathBuf,
+    cargo_home_dir: PathBuf,
     hosts_file: PathBuf,
     cache: JobCacheLayout,
     limits: ResourceLimits,
     python_tool: Option<ResolvedTool>,
     node_tool: Option<ResolvedTool>,
+    rust_tool: Option<ResolvedTool>,
     browser_runtime: Option<ResolvedBrowserRuntime>,
+    artifacts_store: Option<ArtifactStore>,
+    uploaded_artifacts: Vec<ArtifactRecord>,
     resolved_tools: Vec<ResolvedToolSummary>,
     venv_ready: bool,
 }
@@ -198,6 +246,10 @@ struct LinuxJobSession {
 impl JobSession for LinuxJobSession {
     fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
         self.resolved_tools.clone()
+    }
+
+    fn artifacts(&self) -> Vec<ArtifactRecord> {
+        self.uploaded_artifacts.clone()
     }
 
     fn run_step(
@@ -217,6 +269,9 @@ impl JobSession for LinuxJobSession {
             },
             StepKind::SetupPython(_) => self.run_setup_python(remaining_timeout_secs),
             StepKind::SetupNode(_) => self.run_setup_node(),
+            StepKind::SetupRust(spec) => self.run_setup_rust(spec),
+            StepKind::UploadArtifact(spec) => self.run_upload_artifact(job, spec),
+            StepKind::DownloadArtifact(spec) => self.run_download_artifact(spec),
             StepKind::Run(run_spec) => {
                 self.run_shell_step(job, step, run_spec, remaining_timeout_secs)
             }
@@ -307,6 +362,108 @@ impl LinuxJobSession {
         }
     }
 
+    fn run_setup_rust(&self, spec: &crate::workflow::SetupRustSpec) -> StepOutcome {
+        let Some(tool) = &self.rust_tool else {
+            return runner_error("Rust toolchain was not resolved for rust-toolchain step.");
+        };
+        let extra = if spec.targets.is_empty() && spec.components.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (requested targets={:?}, components={:?})",
+                spec.targets, spec.components
+            )
+        };
+        StepOutcome {
+            status: StepStatus::Passed,
+            exit_code: Some(0),
+            failure_kind: None,
+            elapsed_ms: 0,
+            output: format!(
+                "Rust {} mounted read-only at {RUST_MOUNT} with offline CARGO_TARGET_DIR=/tmp/cargo-target and CARGO_HOME=/tmp/cargo-home.{extra}",
+                tool.resolved_version
+            ),
+            truncated: false,
+        }
+    }
+
+    fn run_upload_artifact(
+        &mut self,
+        job: &JobPlan,
+        spec: &crate::workflow::UploadArtifactSpec,
+    ) -> StepOutcome {
+        let start = Instant::now();
+        let Some(store) = self.artifacts_store.as_ref() else {
+            return runner_error("Artifact store is not configured for upload-artifact step.");
+        };
+        match store.upload_from_workspace(
+            &self.work_dir,
+            &spec.name,
+            &spec.paths,
+            &job.id,
+            job.runner.host_os,
+            spec.if_no_files_found,
+        ) {
+            Ok(Some(record)) => {
+                let msg = format!(
+                    "Uploaded artifact '{}' ({} files, {} bytes, manifest_sha256={}).",
+                    record.name,
+                    record.files.len(),
+                    record.total_bytes,
+                    record.manifest_sha256
+                );
+                self.uploaded_artifacts.push(record);
+                StepOutcome {
+                    status: StepStatus::Passed,
+                    exit_code: Some(0),
+                    failure_kind: None,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    output: msg,
+                    truncated: false,
+                }
+            }
+            Ok(None) => StepOutcome {
+                status: StepStatus::Passed,
+                exit_code: Some(0),
+                failure_kind: None,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                output: format!(
+                    "No files matched artifact '{}' (if-no-files-found={:?}).",
+                    spec.name, spec.if_no_files_found
+                ),
+                truncated: false,
+            },
+            Err(err) => runner_error(err),
+        }
+    }
+
+    fn run_download_artifact(&self, spec: &crate::workflow::DownloadArtifactSpec) -> StepOutcome {
+        let start = Instant::now();
+        let Some(store) = self.artifacts_store.as_ref() else {
+            return runner_error("Artifact store is not configured for download-artifact step.");
+        };
+        match store.download_to_workspace(&spec.name, &self.work_dir, spec.path.as_deref()) {
+            Ok(record) => {
+                let dest = spec.path.as_deref().unwrap_or(".");
+                StepOutcome {
+                    status: StepStatus::Passed,
+                    exit_code: Some(0),
+                    failure_kind: None,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    output: format!(
+                        "Downloaded and SHA-256 verified artifact '{}' ({} files, {} bytes, manifest_sha256={}) into '{dest}'.",
+                        record.name,
+                        record.files.len(),
+                        record.total_bytes,
+                        record.manifest_sha256
+                    ),
+                    truncated: false,
+                }
+            }
+            Err(err) => runner_error(err),
+        }
+    }
+
     fn run_shell_step(
         &self,
         job: &JobPlan,
@@ -341,6 +498,10 @@ impl LinuxJobSession {
         }
         if let Some(ref node) = self.node_tool {
             let (_, _, bin_dir) = sandbox_tool_paths(node, NODE_MOUNT);
+            path_parts.push(bin_dir);
+        }
+        if let Some(ref rust) = self.rust_tool {
+            let (_, _, bin_dir) = sandbox_tool_paths(rust, RUST_MOUNT);
             path_parts.push(bin_dir);
         }
         path_parts.push("/usr/bin:/bin".to_owned());
@@ -431,6 +592,29 @@ impl LinuxJobSession {
                 "--setenv",
                 "npm_config_update_notifier",
                 "false",
+            ]);
+        }
+
+        if let Some(ref rust) = self.rust_tool {
+            if !rust.is_system_usr {
+                cmd.arg("--ro-bind").arg(&rust.root_dir).arg(RUST_MOUNT);
+            }
+            cmd.arg("--bind")
+                .arg(&self.cargo_target_dir)
+                .arg("/tmp/cargo-target");
+            cmd.arg("--bind")
+                .arg(&self.cargo_home_dir)
+                .arg("/tmp/cargo-home");
+            cmd.args([
+                "--setenv",
+                "CARGO_TARGET_DIR",
+                "/tmp/cargo-target",
+                "--setenv",
+                "CARGO_HOME",
+                "/tmp/cargo-home",
+                "--setenv",
+                "CARGO_NET_OFFLINE",
+                "true",
             ]);
         }
 
@@ -1237,6 +1421,8 @@ jobs:
             cache_root: cache_dir.path().to_path_buf(),
             selected_jobs: None,
             browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
         };
 
         let result = execute_workflow_plan(&plan, &req, "test/linux", &opts, &LinuxStepRunner);
@@ -1319,6 +1505,8 @@ jobs:
             cache_root: cache_dir.path().to_path_buf(),
             selected_jobs: None,
             browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
         };
 
         let result = execute_workflow_plan(&plan, &req, "test/py-venv", &opts, &LinuxStepRunner);
@@ -1529,6 +1717,8 @@ jobs:
                 cache_root: cache_dir.path().to_path_buf(),
                 selected_jobs: None,
                 browser: crate::workflow::browser::BrowserProfileConfig::default(),
+                artifacts_dir: None,
+                host_registry: crate::isolation::hosts::HostRegistry::default(),
             };
 
             let result = execute_workflow_plan(
@@ -1659,6 +1849,8 @@ jobs:
                 playwright_browsers_dir: Some(pw_dir),
                 require_ffmpeg: false,
             },
+            artifacts_dir: None,
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
         };
 
         let result =
@@ -1722,6 +1914,8 @@ jobs:
                 playwright_browsers_dir: Some(PathBuf::from("/nonexistent/priism-pw-dir")),
                 require_ffmpeg: false,
             },
+            artifacts_dir: None,
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
         };
 
         let result =
@@ -1792,6 +1986,8 @@ jobs:
             cache_root: cache_dir.path().to_path_buf(),
             selected_jobs: None,
             browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
         };
 
         let result =
@@ -1820,5 +2016,237 @@ jobs:
             leaked.is_empty(),
             "runner-temp leaked after job completion: {leaked:?}"
         );
+    }
+
+    #[test]
+    fn linux_rust_node_and_cross_job_artifact_sha256_handoff() {
+        let resolver = HostToolResolver::new();
+        if resolver.resolve(ToolKind::Rust, "stable").is_err()
+            || resolver.resolve(ToolKind::Node, "22").is_err()
+        {
+            eprintln!("skipping test: host rust stable or node 22 not found");
+            return;
+        }
+        let yaml = r#"
+name: RustNodeArtifacts
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Verify tools and emit artifact
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+          test "$CARGO_TARGET_DIR" = "/tmp/cargo-target"
+          test "$CARGO_HOME" = "/tmp/cargo-home"
+          mkdir -p dist
+          printf 'linux-build-payload' > dist/output.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-out
+          path: dist/output.txt
+          if-no-files-found: error
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: build-out
+          path: downloaded
+      - name: Verify downloaded payload
+        run: |
+          test "$(cat downloaded/dist/output.txt)" = "linux-build-payload"
+          echo "ARTIFACT_HANDOFF_OK"
+"#;
+        let (repo, sha) = create_temp_git_repo(&[
+            (".github/workflows/ci.yml", yaml),
+            (
+                "package.json",
+                "{\"name\":\"rust-node-fixture\",\"version\":\"1.0.0\"}\n",
+            ),
+            (
+                "package-lock.json",
+                "{\"name\":\"rust-node-fixture\",\"version\":\"1.0.0\",\"lockfileVersion\":3,\"requires\":true,\"packages\":{\"\":{\"name\":\"rust-node-fixture\",\"version\":\"1.0.0\"}}}\n",
+            ),
+        ]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: true,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 60,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: Some(artifacts_dir.path().to_path_buf()),
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
+        };
+
+        let result = execute_workflow_plan(
+            &plan,
+            &req,
+            "test/rust-node-artifacts",
+            &opts,
+            &LinuxStepRunner,
+        );
+        assert!(
+            result.passed,
+            "expected rust+node+artifact workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        assert_eq!(result.artifacts.len(), 1);
+        assert_eq!(result.artifacts[0].name, "build-out");
+        assert_eq!(result.artifacts[0].total_bytes, 19);
+
+        let build = result.jobs.iter().find(|j| j.job_id == "build").unwrap();
+        assert_eq!(build.artifacts.len(), 1);
+        assert!(build
+            .resolved_tools
+            .iter()
+            .any(|t| t.kind == ToolKind::Rust));
+        assert!(build
+            .resolved_tools
+            .iter()
+            .any(|t| t.kind == ToolKind::Node));
+
+        let verify = result.jobs.iter().find(|j| j.job_id == "verify").unwrap();
+        assert!(verify.steps[2].output.contains("ARTIFACT_HANDOFF_OK"));
+    }
+
+    #[test]
+    fn linux_download_artifact_rejects_tampered_file_as_runner_error() {
+        let artifacts_dir = tempfile::tempdir().unwrap();
+        let src_ws = tempfile::tempdir().unwrap();
+        fs::write(src_ws.path().join("pkg.bin"), b"original").unwrap();
+
+        let store = ArtifactStore::new(artifacts_dir.path().to_path_buf()).unwrap();
+        store
+            .upload_from_workspace(
+                src_ws.path(),
+                "tampered-pkg",
+                &["pkg.bin".to_owned()],
+                "upstream",
+                crate::workflow::HostOs::Linux,
+                crate::workflow::MissingFilePolicy::Error,
+            )
+            .unwrap();
+        // Tamper with stored file after upload (same length to exercise SHA-256 check).
+        fs::write(store.root().join("tampered-pkg/files/pkg.bin"), b"corrupt!").unwrap();
+
+        let yaml = r#"
+name: TamperedArtifact
+on: push
+jobs:
+  consume:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tampered-pkg
+          path: out
+"#;
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 30,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: Some(artifacts_dir.path().to_path_buf()),
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
+        };
+
+        let result = execute_workflow_plan(&plan, &req, "test/tampered", &opts, &LinuxStepRunner);
+        assert!(!result.passed);
+        assert_eq!(result.failure_kind, Some(FailureKind::Runner));
+        assert_eq!(result.jobs[0].steps[1].status, StepStatus::RunnerError);
+        assert!(result.jobs[0].steps[1]
+            .output
+            .contains("SHA-256 verification failed"));
+    }
+
+    #[test]
+    fn rust_resolver_skips_unix_rustup_proxy_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_fake_rust = |root: &Path, rustc_out: &str| {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let rustc = bin.join("rustc");
+            let cargo = bin.join("cargo");
+            fs::write(&rustc, format!("#!/bin/sh\necho '{rustc_out}'\n")).unwrap();
+            fs::write(&cargo, "#!/bin/sh\necho 'cargo 1.90.0'\n").unwrap();
+            for exe in [&rustc, &cargo] {
+                let status = Command::new("chmod")
+                    .args(["755", exe.to_string_lossy().as_ref()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        };
+
+        let proxy_dir = dir.path().join("proxy");
+        fs::create_dir_all(&proxy_dir).unwrap();
+        let rustup = proxy_dir.join("rustup");
+        fs::write(&rustup, "#!/bin/sh\necho 'rustup 1.28.0'\n").unwrap();
+        let status = Command::new("chmod")
+            .args(["755", rustup.to_string_lossy().as_ref()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::os::unix::fs::symlink(&rustup, proxy_dir.join("rustc")).unwrap();
+
+        let v190 = dir.path().join("1.90.0-x86_64-unknown-linux-gnu");
+        make_fake_rust(&v190, "rustc 1.90.0 (1159e78c4 2025-09-14)");
+
+        let resolver = HostToolResolver::new().with_rust_dirs(vec![proxy_dir, v190.clone()]);
+        let resolved = resolver.resolve(ToolKind::Rust, "1.90").unwrap();
+        assert_eq!(resolved.resolved_version, "1.90.0");
+        assert_eq!(resolved.root_dir, fs::canonicalize(&v190).unwrap());
     }
 }

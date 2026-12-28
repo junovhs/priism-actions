@@ -17,6 +17,8 @@ fn execute_workflow_request(
     allow_network_prep: bool,
     selected_jobs: Option<Vec<String>>,
     browser: crate::workflow::browser::BrowserProfileConfig,
+    artifacts_dir: Option<PathBuf>,
+    host_registry: crate::isolation::hosts::HostRegistry,
     step_runner: &dyn StepRunner,
 ) -> Result<Run> {
     if let Err(e) = limits.validate() {
@@ -81,6 +83,8 @@ fn execute_workflow_request(
         cache_root,
         selected_jobs,
         browser,
+        artifacts_dir,
+        host_registry,
     };
     let result = execute_workflow_plan(&plan, req, scope, &options, step_runner);
     let log = format_run_text(&result);
@@ -183,6 +187,8 @@ fn run_trusted_linux_tarball(
         false,
         None,
         crate::workflow::browser::BrowserProfileConfig::default(),
+        None,
+        crate::isolation::hosts::HostRegistry::default(),
         step_runner,
     )
 }
@@ -221,6 +227,20 @@ fn execute_item_with_runner(
             .clone()
             .or_else(|| config.limits.clone())
             .unwrap_or_else(ResourceLimits::workflow_default);
+        let artifacts_dir = snapshot
+            .artifacts_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let remote_adapters = snapshot
+            .host_adapters
+            .iter()
+            .map(|(os, path)| (os.clone(), PathBuf::from(path)))
+            .collect();
+        let host_registry = crate::isolation::hosts::HostRegistry::with_local_os(
+            crate::isolation::hosts::HostRegistry::local_os(),
+            remote_adapters,
+        );
         return execute_workflow_request(
             &req,
             &item.repo.name,
@@ -230,6 +250,8 @@ fn execute_item_with_runner(
             snapshot.allow_network_prep,
             snapshot.selected_jobs.clone(),
             snapshot.browser.clone().unwrap_or_default(),
+            artifacts_dir,
+            host_registry,
             step_runner,
         );
     }
@@ -527,6 +549,8 @@ mod tests {
             limits: None,
             selected_jobs: None,
             browser: None,
+            artifacts_dir: None,
+            host_adapters: BTreeMap::new(),
         };
 
         let open_calls = Arc::new(AtomicUsize::new(0));

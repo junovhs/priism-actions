@@ -946,7 +946,7 @@ fn run_workflow_prep_cli(args: &[String]) -> i32 {
 }
 
 fn workflow_run_usage() -> &'static str {
-    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--job <ID>]... [--browser-profile] [--playwright-dir <DIR>] [--approve] [--allow-network] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
+    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--job <ID>]... [--browser-profile] [--playwright-dir <DIR>] [--artifacts-dir <DIR>] [--host-adapter <os>=<path>]... [--approve] [--allow-network] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
 }
 
 struct WorkflowRunArgs {
@@ -956,6 +956,8 @@ struct WorkflowRunArgs {
     workflow_path: String,
     selected_jobs: Option<Vec<String>>,
     browser: workflow::browser::BrowserProfileConfig,
+    artifacts_dir: Option<std::path::PathBuf>,
+    host_adapters: std::collections::BTreeMap<String, String>,
     approve: bool,
     allow_network: bool,
     state_dir: Option<std::path::PathBuf>,
@@ -970,6 +972,9 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
     let mut selected_jobs: Vec<String> = Vec::new();
     let mut browser_profile = false;
     let mut playwright_dir: Option<std::path::PathBuf> = None;
+    let mut artifacts_dir: Option<std::path::PathBuf> = None;
+    let mut host_adapters: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut approve = false;
     let mut allow_network = false;
     let mut state_dir: Option<std::path::PathBuf> = None;
@@ -1049,6 +1054,62 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
                     )
                 })?;
                 playwright_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--artifacts-dir" => {
+                if artifacts_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --artifacts-dir flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <DIR> after --artifacts-dir.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                if dir.trim().is_empty() {
+                    return Err(format!(
+                        "Empty <DIR> after --artifacts-dir.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                artifacts_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--host-adapter" => {
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <os>=<path> after --host-adapter.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                let (os, path) = raw.split_once('=').ok_or_else(|| {
+                    format!(
+                        "Invalid --host-adapter value '{raw}'. Expected <os>=<path>.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                if !matches!(os, "linux" | "windows" | "macos") {
+                    return Err(format!(
+                        "Invalid host OS '{os}' for --host-adapter. Expected linux, windows, or macos.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                if path.trim().is_empty() {
+                    return Err(format!(
+                        "Empty adapter path in --host-adapter '{raw}'.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                if host_adapters.contains_key(os) {
+                    return Err(format!(
+                        "Duplicate --host-adapter for host OS '{os}'.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                host_adapters.insert(os.to_owned(), path.to_owned());
                 i += 2;
             }
             "--approve" => {
@@ -1197,6 +1258,8 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
         workflow_path,
         selected_jobs,
         browser,
+        artifacts_dir,
+        host_adapters,
         approve,
         allow_network,
         state_dir,
@@ -1319,6 +1382,11 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
         limits: Some(parsed.limits),
         selected_jobs: parsed.selected_jobs,
         browser: parsed.browser.enabled.then_some(parsed.browser),
+        artifacts_dir: parsed
+            .artifacts_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        host_adapters: parsed.host_adapters,
     };
 
     let repo = match board.enqueue_local_snapshot(snapshot, timestamp) {
@@ -2111,6 +2179,8 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
             cache_root,
             selected_jobs: None,
             browser: workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: isolation::hosts::HostRegistry::default(),
         };
         let step_runner = isolation::default_step_runner();
         Some((options, step_runner, lock))

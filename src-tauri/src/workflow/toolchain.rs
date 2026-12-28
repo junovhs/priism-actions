@@ -1,4 +1,4 @@
-//! OS-independent toolchain version parsing and host tool discovery for Python and Node.
+//! OS-independent toolchain version parsing and host tool discovery for Python, Node, and Rust.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 pub enum ToolKind {
     Python,
     Node,
+    Rust,
 }
 
 impl ToolKind {
@@ -17,6 +18,7 @@ impl ToolKind {
         match self {
             ToolKind::Python => "Python",
             ToolKind::Node => "Node",
+            ToolKind::Rust => "Rust",
         }
     }
 
@@ -24,6 +26,7 @@ impl ToolKind {
         match self {
             ToolKind::Python => "PRIISM_PYTHON_DIRS",
             ToolKind::Node => "PRIISM_NODE_DIRS",
+            ToolKind::Rust => "PRIISM_RUST_DIRS",
         }
     }
 }
@@ -119,6 +122,7 @@ pub trait ToolResolver {
 pub struct HostToolResolver {
     extra_python_dirs: Vec<PathBuf>,
     extra_node_dirs: Vec<PathBuf>,
+    extra_rust_dirs: Vec<PathBuf>,
 }
 
 impl HostToolResolver {
@@ -133,7 +137,15 @@ impl HostToolResolver {
         Self {
             extra_python_dirs,
             extra_node_dirs,
+            extra_rust_dirs: Vec::new(),
         }
+    }
+
+    /// Attaches explicit Rust toolchain directories (checked before env/host roots).
+    #[cfg(test)]
+    pub fn with_rust_dirs(mut self, extra_rust_dirs: Vec<PathBuf>) -> Self {
+        self.extra_rust_dirs = extra_rust_dirs;
+        self
     }
 
     fn candidate_dirs(&self, kind: ToolKind) -> Vec<PathBuf> {
@@ -143,9 +155,10 @@ impl HostToolResolver {
         match kind {
             ToolKind::Python => dirs.extend(self.extra_python_dirs.iter().cloned()),
             ToolKind::Node => dirs.extend(self.extra_node_dirs.iter().cloned()),
+            ToolKind::Rust => dirs.extend(self.extra_rust_dirs.iter().cloned()),
         }
 
-        // 2. PRIISM_PYTHON_DIRS / PRIISM_NODE_DIRS env overrides
+        // 2. PRIISM_PYTHON_DIRS / PRIISM_NODE_DIRS / PRIISM_RUST_DIRS env overrides
         if let Some(val) = std::env::var_os(kind.env_override_var()) {
             for entry in std::env::split_paths(&val) {
                 if !entry.as_os_str().is_empty() {
@@ -172,6 +185,10 @@ impl HostToolResolver {
                     push_nested_dirs(&mut dirs, &home.join(".fnm/node-versions"), "installation");
                     push_child_dirs(&mut dirs, &home.join(".volta/tools/image/node"));
                 }
+                ToolKind::Rust => {
+                    push_child_dirs(&mut dirs, &home.join(".rustup/toolchains"));
+                    dirs.push(home.join(".cargo/bin"));
+                }
             }
         }
 
@@ -194,8 +211,11 @@ impl HostToolResolver {
 
 impl ToolResolver for HostToolResolver {
     fn resolve(&self, kind: ToolKind, requested: &str) -> Result<ResolvedTool, String> {
-        let spec = VersionSpec::parse(requested)?;
         let candidates = self.candidate_dirs(kind);
+        if kind == ToolKind::Rust {
+            return resolve_rust_from_dirs(requested, &candidates);
+        }
+        let spec = VersionSpec::parse(requested)?;
         resolve_from_dirs(kind, &spec, &candidates)
     }
 }
@@ -228,6 +248,128 @@ fn candidate_executable_names(kind: ToolKind) -> &'static [&'static str] {
     match kind {
         ToolKind::Python => &["python3", "python", "python.exe"],
         ToolKind::Node => &["node", "node.exe"],
+        ToolKind::Rust => &["rustc", "rustc.exe"],
+    }
+}
+
+fn is_rustup_proxy(canonical: &Path) -> bool {
+    matches!(
+        canonical.file_name().and_then(|n| n.to_str()),
+        Some("rustup" | "rustup.exe")
+    )
+}
+
+fn resolve_rust_from_dirs(requested: &str, dirs: &[PathBuf]) -> Result<ResolvedTool, String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err("Rust toolchain specification must not be empty.".to_owned());
+    }
+    let semver = VersionSpec::parse(trimmed).ok();
+    let lower_req = trimmed.to_ascii_lowercase();
+    let is_channel = matches!(
+        lower_req.as_str(),
+        "stable" | "nightly" | "beta" | "default"
+    );
+
+    let mut seen_exes = BTreeSet::new();
+    let mut available = BTreeSet::new();
+    let mut exact_dir_match: Option<((u32, u32, u32), ResolvedTool)> = None;
+    let mut best_match: Option<((u32, u32, u32), ResolvedTool)> = None;
+
+    for dir in dirs {
+        for exe_name in candidate_executable_names(ToolKind::Rust) {
+            let direct = dir.join(exe_name);
+            let in_bin = dir.join("bin").join(exe_name);
+            for path in [in_bin, direct] {
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(canonical) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                if is_rustup_proxy(&canonical) {
+                    continue;
+                }
+                if !seen_exes.insert(canonical.clone()) {
+                    continue;
+                }
+                let Some(version) = probe_tool_version(ToolKind::Rust, &canonical) else {
+                    continue;
+                };
+                let ver_str = format!("{}.{}.{}", version.0, version.1, version.2);
+                let (root_dir, executable_rel) = split_root_and_exe(&canonical);
+                let dir_name = root_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !dir_name.is_empty() {
+                    available.insert(format!("{ver_str} ({dir_name})"));
+                } else {
+                    available.insert(ver_str.clone());
+                }
+
+                let package_manager_rel = find_package_manager_rel(ToolKind::Rust, &root_dir);
+                let is_system_usr = root_dir == Path::new("/usr");
+                let candidate = ResolvedTool {
+                    kind: ToolKind::Rust,
+                    requested: trimmed.to_owned(),
+                    resolved_version: ver_str,
+                    root_dir,
+                    executable_rel,
+                    package_manager_rel,
+                    is_system_usr,
+                };
+
+                let matches_dir_prefix =
+                    dir_name == lower_req || dir_name.starts_with(&format!("{lower_req}-"));
+                if matches_dir_prefix {
+                    if exact_dir_match
+                        .as_ref()
+                        .is_none_or(|(best_ver, _)| version > *best_ver)
+                    {
+                        exact_dir_match = Some((version, candidate));
+                    }
+                    continue;
+                }
+
+                if let Some(ref spec) = semver {
+                    if spec.matches(version)
+                        && best_match
+                            .as_ref()
+                            .is_none_or(|(best_ver, _)| version > *best_ver)
+                    {
+                        best_match = Some((version, candidate));
+                    }
+                } else if is_channel
+                    && (lower_req == "default"
+                        || (lower_req == "stable"
+                            && !dir_name.starts_with("nightly")
+                            && !dir_name.starts_with("beta")))
+                    && best_match
+                        .as_ref()
+                        .is_none_or(|(best_ver, _)| version > *best_ver)
+                {
+                    best_match = Some((version, candidate));
+                }
+            }
+        }
+    }
+
+    if let Some((_, tool)) = exact_dir_match.or(best_match) {
+        return Ok(tool);
+    }
+
+    if available.is_empty() {
+        Err(format!(
+            "Rust '{trimmed}' was not found (no usable standalone rustc installations detected)."
+        ))
+    } else {
+        let list: Vec<String> = available.into_iter().collect();
+        Err(format!(
+            "Rust '{trimmed}' was not found (available toolchains: {}).",
+            list.join(", ")
+        ))
     }
 }
 
@@ -336,6 +478,7 @@ fn find_package_manager_rel(kind: ToolKind, root_dir: &Path) -> Option<PathBuf> 
             "bin/npm",
             "node_modules/npm/bin/npm-cli.js",
         ],
+        ToolKind::Rust => &["bin/cargo", "bin/cargo.exe", "cargo", "cargo.exe"],
     };
     candidates
         .iter()
@@ -369,6 +512,7 @@ fn parse_version_output(kind: ToolKind, text: &str) -> Option<(u32, u32, u32)> {
     let version_token = match kind {
         ToolKind::Python => trimmed.strip_prefix("Python")?.trim(),
         ToolKind::Node => trimmed.strip_prefix('v').unwrap_or(trimmed).trim(),
+        ToolKind::Rust => trimmed.strip_prefix("rustc")?.trim(),
     };
     let core = version_token.split_whitespace().next()?;
     let mut parts = core.split('.');
@@ -486,5 +630,72 @@ mod tests {
         let py = resolver.resolve(ToolKind::Python, "3.12").unwrap();
         assert_eq!(py.resolved_version, "3.12.15");
         assert_eq!(py.executable_rel, PathBuf::from("bin/python3"));
+    }
+
+    #[test]
+    fn resolves_rust_toolchain_by_channel_and_semver_and_skips_rustup_proxy() {
+        let dir = tempdir().unwrap();
+        let make_fake_rust = |root: &Path, rustc_out: &str| {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let rustc = bin.join("rustc");
+            let cargo = bin.join("cargo");
+            fs::write(&rustc, format!("#!/bin/sh\necho '{rustc_out}'\n")).unwrap();
+            fs::write(&cargo, "#!/bin/sh\necho 'cargo 1.90.0'\n").unwrap();
+            for exe in [&rustc, &cargo] {
+                let status = Command::new("chmod")
+                    .args(["755", exe.to_string_lossy().as_ref()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        };
+
+        let stable = dir.path().join("stable-x86_64-unknown-linux-gnu");
+        let v190 = dir.path().join("1.90.0-x86_64-unknown-linux-gnu");
+        let nightly = dir.path().join("nightly-x86_64-unknown-linux-gnu");
+        make_fake_rust(&stable, "rustc 1.91.0 (aaaa 2025-10-01)");
+        make_fake_rust(&v190, "rustc 1.90.0 (1159e78c4 2025-09-14)");
+        make_fake_rust(&nightly, "rustc 1.93.0-nightly (bbbb 2025-11-01)");
+
+        // Verify a direct rustup binary is skipped (unix symlink proxy test lives in isolation/).
+        let proxy_dir = dir.path().join("proxy");
+        fs::create_dir_all(&proxy_dir).unwrap();
+        let rustup = proxy_dir.join("rustup");
+        fs::write(&rustup, "#!/bin/sh\necho 'rustup 1.28.0'\n").unwrap();
+        let _ = Command::new("chmod")
+            .args(["755", rustup.to_string_lossy().as_ref()])
+            .status()
+            .unwrap();
+
+        assert_eq!(
+            parse_version_output(ToolKind::Rust, "rustc 1.90.0 (1159e78c4 2025-09-14)\n"),
+            Some((1, 90, 0))
+        );
+        assert_eq!(
+            parse_version_output(ToolKind::Rust, "rustc 1.93.0-nightly (bbbb 2025-11-01)\n"),
+            Some((1, 93, 0))
+        );
+
+        let dirs = vec![proxy_dir, stable.clone(), v190.clone(), nightly.clone()];
+        let res_stable = resolve_rust_from_dirs("stable", &dirs).unwrap();
+        assert_eq!(res_stable.resolved_version, "1.91.0");
+        assert_eq!(res_stable.root_dir, fs::canonicalize(&stable).unwrap());
+        assert_eq!(
+            res_stable.package_manager_rel,
+            Some(PathBuf::from("bin/cargo"))
+        );
+
+        let res_190 = resolve_rust_from_dirs("1.90", &dirs).unwrap();
+        assert_eq!(res_190.resolved_version, "1.90.0");
+        assert_eq!(res_190.root_dir, fs::canonicalize(&v190).unwrap());
+
+        let res_nightly = resolve_rust_from_dirs("nightly", &dirs).unwrap();
+        assert_eq!(res_nightly.resolved_version, "1.93.0");
+        assert_eq!(res_nightly.root_dir, fs::canonicalize(&nightly).unwrap());
+
+        let resolver = HostToolResolver::new().with_rust_dirs(vec![v190]);
+        let via_resolver = resolver.resolve(ToolKind::Rust, "1.90.0").unwrap();
+        assert_eq!(via_resolver.resolved_version, "1.90.0");
     }
 }

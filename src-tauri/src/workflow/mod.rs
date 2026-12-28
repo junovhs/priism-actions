@@ -1,10 +1,12 @@
 pub mod actions;
+pub mod artifacts;
 pub mod browser;
 pub mod deps;
 pub mod events;
 pub mod exec;
 pub mod expr;
 pub mod limits;
+pub mod matrix;
 pub mod parity;
 pub mod parser;
 pub mod render;
@@ -96,6 +98,48 @@ pub enum HostOs {
     Unsupported,
 }
 
+impl HostOs {
+    /// Returns the GitHub Actions `runner.os` string representation.
+    pub fn runner_os_str(self) -> &'static str {
+        match self {
+            HostOs::Linux => "Linux",
+            HostOs::Windows => "Windows",
+            HostOs::Macos => "macOS",
+            HostOs::Unsupported => "",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixStrategy {
+    #[serde(default = "default_true")]
+    pub fail_fast: bool,
+    #[serde(default)]
+    pub max_parallel: Option<u32>,
+    #[serde(default)]
+    pub axes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub include: Vec<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub exclude: Vec<BTreeMap<String, String>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for MatrixStrategy {
+    fn default() -> Self {
+        Self {
+            fail_fast: true,
+            max_parallel: None,
+            axes: BTreeMap::new(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerSpec {
     pub labels: Vec<String>,
@@ -113,6 +157,12 @@ pub struct JobPlan {
     pub env: BTreeMap<String, String>,
     pub defaults: RunDefaults,
     pub timeout_minutes: Option<u32>,
+    #[serde(default)]
+    pub strategy: Option<MatrixStrategy>,
+    #[serde(default)]
+    pub matrix_values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub template_job_id: Option<String>,
     pub checkout: Option<CheckoutSpec>,
     pub tool_setups: Vec<ToolSetupSpec>,
     pub steps: Vec<StepPlan>,
@@ -137,6 +187,9 @@ pub enum StepKind {
     Checkout(CheckoutSpec),
     SetupPython(SetupPythonSpec),
     SetupNode(SetupNodeSpec),
+    SetupRust(SetupRustSpec),
+    UploadArtifact(UploadArtifactSpec),
+    DownloadArtifact(DownloadArtifactSpec),
     Run(RunSpec),
     UnsupportedAction {
         uses: String,
@@ -180,10 +233,51 @@ pub struct SetupNodeSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupRustSpec {
+    pub action: ActionRef,
+    pub toolchain: String,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub components: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingFilePolicy {
+    #[default]
+    Warn,
+    Error,
+    Ignore,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadArtifactSpec {
+    pub action: ActionRef,
+    pub name: String,
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub if_no_files_found: MissingFilePolicy,
+    #[serde(default)]
+    pub retention_days: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadArtifactSpec {
+    pub action: ActionRef,
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub merge_multiple: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case")]
 pub enum ToolSetupSpec {
     Python(SetupPythonSpec),
     Node(SetupNodeSpec),
+    Rust(SetupRustSpec),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
