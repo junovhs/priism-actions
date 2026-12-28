@@ -43,7 +43,6 @@ impl HostRegistry {
     }
 
     /// Creates a registry for a specific local OS and optional remote adapters.
-    #[allow(dead_code)] // Used by unit tests and CLI/adapter wiring in ISS-21 Task 3.
     pub fn with_local_os(local_os: HostOs, remote_adapters: BTreeMap<String, PathBuf>) -> Self {
         Self {
             local_os,

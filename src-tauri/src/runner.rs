@@ -119,6 +119,10 @@ pub(super) struct LocalSnapshotRef {
     pub selected_jobs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<crate::workflow::browser::BrowserProfileConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_adapters: BTreeMap<String, String>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub(super) struct Item {
@@ -1233,6 +1237,8 @@ mod tests {
             limits: None,
             selected_jobs: None,
             browser: None,
+            artifacts_dir: None,
+            host_adapters: BTreeMap::new(),
         };
 
         let r1 = board
