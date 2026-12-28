@@ -1,5 +1,7 @@
 pub mod actions;
 pub mod parser;
+pub mod render;
+pub mod snapshot;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -223,4 +225,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn plan_workflow_yaml(source: WorkflowSource, yaml: &str) -> WorkflowPlan {
     parser::parse_workflow_yaml(source, yaml)
+}
+
+pub fn plan_from_snapshot(req: &snapshot::SnapshotRequest) -> Result<WorkflowPlan, String> {
+    let loaded = snapshot::load_workflow(req)?;
+    let mut plan = plan_workflow_yaml(loaded.source, &loaded.content);
+    plan.sha256 = loaded.sha256;
+    Ok(plan)
 }
