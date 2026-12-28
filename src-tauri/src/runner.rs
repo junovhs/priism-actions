@@ -43,6 +43,9 @@ pub(super) fn root() -> PathBuf {
 fn windows() -> PathBuf {
     home().join(".config/priism-actions/windows")
 }
+pub(super) fn project_names(scope: &str) -> Result<Vec<String>> {
+    Ok(discover(scope)?.projects.into_iter().map(|r| r.name).collect())
+}
 pub(super) fn job_slot() -> Result<Option<fs::File>> {
     init()?;
     let file = fs::File::create(root().join("job.lock")).map_err(err)?;

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { trackSheen, stagger } from "./motion";
 import { Presence } from "./Presence";
+import { UsageReview } from "./UsageReview";
 import "./styles.css";
 
 type Repo = { name: string; id: string; sha: string; private: boolean };
@@ -700,6 +701,7 @@ function App() {
           </details>
         ))}
       </section>
+      {isUser && <UsageReview scope={scope.trim()} />}
     </main>
   );
 }

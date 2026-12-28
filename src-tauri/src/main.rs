@@ -1,3 +1,4 @@
+mod usage;
 mod github;
 mod isolation;
 mod runner;
@@ -3028,6 +3029,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("--workflow-replay") {
         std::process::exit(run_workflow_replay_cli(&args[1..]));
     }
+    if args.first().map(String::as_str) == Some("--usage-review") {
+        std::process::exit(usage::run_cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("--workflow-migrate") {
         std::process::exit(run_workflow_migrate_cli(&args[1..]));
     }
@@ -3053,6 +3057,11 @@ fn main() {
         }
         return;
     }
+    // Opening the window here would leave a script with a typo waiting forever.
+    if let Some(option) = args.first() {
+        eprintln!("Unknown option '{option}'. Run without options to open the app.");
+        std::process::exit(1)
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             account,
@@ -3060,7 +3069,8 @@ fn main() {
             runner::status,
             runner::preview,
             runner::control,
-            workflow_plan
+            workflow_plan,
+            usage::usage_review
         ])
         .run(tauri::generate_context!())
         .expect("desktop runtime");

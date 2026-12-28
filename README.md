@@ -54,6 +54,19 @@ These commands edit the file on your disk only. Nothing changes on GitHub until 
 - Priism also refuses deployments, jobs that use secrets or write permissions, and jobs whose `needs` would be split between GitHub and your computer.
 - Rollback restores the original file exactly. It refuses if the file has changed since the switch.
 
+## Reviewing GitHub Actions usage
+
+Select **Review usage** in the app, or run:
+
+```sh
+priism-actions --usage-review OWNER
+priism-actions --usage-review OWNER/REPOSITORY --days 7 --json
+```
+
+It reads the last 30 days of run history and shows runs, triggers and measured time for each repository and workflow, with hosted and self-hosted time apart. Time spent waiting for a machine is not counted. These are not billed minutes.
+
+It also points out patterns worth a look, with links to the runs: automated commits that keep starting another workflow, repeat runs on files that already passed, two workflows running the same steps, scheduled runs with nothing new, and workflows that almost always fail. Being busy is not a reason to be listed. It never changes anything on GitHub. It makes about one request per run, so a busy account takes a few minutes.
+
 ## Optional Windows VM
 
 Windows runs are manual. They require a trusted guest with OpenSSH, tar and a writable home directory. The guest uses its own CPU and memory settings and may have network access and persistent credentials. It does not get the Linux sandbox. **Only approve trusted Windows commits.**
