@@ -819,6 +819,8 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
         "--worker" => Some(worker::run()),
         "--enable" => Some(enable_cli(&args[1..])),
         "--pause" => Some(service::pause()),
+        #[cfg(windows)]
+        "--stop-worker" => Some(service::stop()),
         "--queue" | "--cancel" => Some((|| {
             let b: Board = load("board.json")?;
             let item = b

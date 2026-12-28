@@ -7,10 +7,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn command() -> Command {
+pub fn command() -> Command {
     #[cfg(target_os = "macos")]
     for path in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
         if std::path::Path::new(path).is_file() {
+            return Command::new(path);
+        }
+    }
+    // An app that was open during the install still has the old PATH.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("ProgramFiles") {
+        let path = std::path::Path::new(&dir).join(r"GitHub CLI\gh.exe");
+        if path.is_file() {
             return Command::new(path);
         }
     }
@@ -71,7 +79,10 @@ fn run_bounded<W: Write + Send + 'static>(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Cannot start GitHub CLI. Check that gh is installed. {e}"))?;
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "GitHub CLI is not installed.".to_string(),
+            _ => format!("Cannot start GitHub CLI. {e}"),
+        })?;
     let mut stdout = child.stdout.take().unwrap();
     let reader = thread::spawn(move || {
         let mut bounded = (&mut stdout).take(limit);

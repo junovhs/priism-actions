@@ -1,3 +1,6 @@
+// The installed app must not open a console window beside its own.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod github;
 mod isolation;
 mod runner;
@@ -35,7 +38,7 @@ fn login() -> Result<()> {
     #[cfg(windows)]
     let mut terminal = {
         use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("gh");
+        let mut cmd = github::command();
         cmd.creation_flags(0x00000010); // CREATE_NEW_CONSOLE
         cmd
     };
@@ -58,6 +61,22 @@ fn login() -> Result<()> {
         .spawn()
         .map_err(err)?;
     Ok(())
+}
+/// Opens the official GitHub CLI installer in its own window.
+#[tauri::command]
+fn install_github_cli() -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("winget")
+            .args(["install", "--exact", "--id", "GitHub.cli", "--source", "winget"])
+            .creation_flags(0x00000010) // CREATE_NEW_CONSOLE
+            .spawn()
+            .map_err(|_| "Windows Package Manager was not found. Install GitHub CLI from https://cli.github.com, then try again.".to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    Err("Install GitHub CLI from https://cli.github.com, then try again.".into())
 }
 fn valid(repo: &str) -> bool {
     let parts: Vec<_> = repo.split('/').collect();
@@ -3030,6 +3049,15 @@ fn run_workflow_migrate_simulate(args: &[String]) -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if !args.is_empty() {
+        // Lets command-line output reach the terminal that started the app.
+        // SAFETY: takes no pointers. It fails harmlessly without a parent console.
+        unsafe {
+            use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     if args.first().map(String::as_str) == Some("--workflow-plan") {
         std::process::exit(run_workflow_plan_cli(&args[1..]));
     }
@@ -3082,6 +3110,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             account,
             login,
+            install_github_cli,
             runner::status,
             runner::preview,
             runner::control,

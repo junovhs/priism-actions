@@ -164,6 +164,7 @@ function App() {
     [expanded, expand] = useState(false),
     [approval, confirm] = useState<{ repo: Repo; platform: string; session: string }>(),
     [notice, say] = useState("");
+  const [needsCli, setNeedsCli] = useState(false);
   const loaded = useRef(false),
     login = useRef("");
   async function account() {
@@ -173,8 +174,9 @@ function App() {
       login.current = name;
       edit((old) => old || name);
       fail("");
-    } catch {
+    } catch (e) {
       user("-");
+      setNeedsCli(String(e).includes("not installed"));
     }
   }
   async function refresh() {
@@ -208,6 +210,13 @@ function App() {
       clearInterval(id);
     };
   }, []);
+  useEffect(() => {
+    // Pick up the sign-in or install when the person comes back to the window.
+    if (who !== "-") return;
+    const back = () => void account();
+    window.addEventListener("focus", back);
+    return () => window.removeEventListener("focus", back);
+  }, [who]);
   async function chooseTrust(mode: Trust["mode"]) {
     setRepoSearch("");
     setTrust({ mode: "safe" });
@@ -308,12 +317,17 @@ function App() {
         </p>
       </section>
       <Presence show={who === "-"}>
+        <p className="help">
+          {needsCli
+            ? "Priism Actions uses GitHub CLI to reach your account, and it is not installed yet."
+            : "A window opens with a code to enter on github.com. Come back here when you are done."}
+        </p>
         <div className="btn-row">
           <button
             className="btn primary"
-            onClick={() => invoke("login").catch((e) => fail(String(e)))}
+            onClick={() => invoke(needsCli ? "install_github_cli" : "login").catch((e) => fail(String(e)))}
           >
-            Sign in with GitHub
+            {needsCli ? "Install GitHub CLI" : "Sign in with GitHub"}
           </button>
           <button className="btn secondary" onClick={account}>
             Refresh account
@@ -485,7 +499,7 @@ function App() {
             Go online
           </button>
           <p className="help">
-            {linux ? "Starts a user service now and at sign-in. Pause to turn off automatic startup."
+            {linux || host === "Windows" ? "Starts now and whenever you sign in to this computer. Pause to turn that off."
               : "Runs in the background until you pause or sign out. Go online again after signing in."}
           </p>
         </>
