@@ -142,7 +142,7 @@ impl HostToolResolver {
     }
 
     /// Attaches explicit Rust toolchain directories (checked before env/host roots).
-    #[allow(dead_code)] // Used by unit tests and custom host configurations.
+    #[cfg(test)]
     pub fn with_rust_dirs(mut self, extra_rust_dirs: Vec<PathBuf>) -> Self {
         self.extra_rust_dirs = extra_rust_dirs;
         self
@@ -658,7 +658,7 @@ mod tests {
         make_fake_rust(&v190, "rustc 1.90.0 (1159e78c4 2025-09-14)");
         make_fake_rust(&nightly, "rustc 1.93.0-nightly (bbbb 2025-11-01)");
 
-        // Create a rustup proxy symlink and verify it is skipped.
+        // Verify a direct rustup binary is skipped (unix symlink proxy test lives in isolation/).
         let proxy_dir = dir.path().join("proxy");
         fs::create_dir_all(&proxy_dir).unwrap();
         let rustup = proxy_dir.join("rustup");
@@ -667,8 +667,6 @@ mod tests {
             .args(["755", rustup.to_string_lossy().as_ref()])
             .status()
             .unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&rustup, proxy_dir.join("rustc")).unwrap();
 
         assert_eq!(
             parse_version_output(ToolKind::Rust, "rustc 1.90.0 (1159e78c4 2025-09-14)\n"),

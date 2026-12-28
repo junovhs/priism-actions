@@ -87,6 +87,19 @@ impl StepRunner for LinuxStepRunner {
         effective_limits: &ResourceLimits,
         options: &ExecOptions,
     ) -> Result<Box<dyn JobSession>, String> {
+        if job.runner.host_os != crate::workflow::HostOs::Linux {
+            let os_name = match job.runner.host_os {
+                crate::workflow::HostOs::Windows => "windows",
+                crate::workflow::HostOs::Macos => "macos",
+                crate::workflow::HostOs::Unsupported => "unsupported",
+                crate::workflow::HostOs::Linux => unreachable!(),
+            };
+            return Err(format!(
+                "LinuxStepRunner cannot execute '{os_name}' job '{}' locally; remote host-adapter execution for '{os_name}' is not implemented on this host.",
+                job.id
+            ));
+        }
+
         let browser_runtime = if options.browser.enabled {
             Some(resolve_browser_runtime(&options.browser)?)
         } else {
@@ -2196,5 +2209,44 @@ jobs:
         assert!(result.jobs[0].steps[1]
             .output
             .contains("SHA-256 verification failed"));
+    }
+
+    #[test]
+    fn rust_resolver_skips_unix_rustup_proxy_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_fake_rust = |root: &Path, rustc_out: &str| {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let rustc = bin.join("rustc");
+            let cargo = bin.join("cargo");
+            fs::write(&rustc, format!("#!/bin/sh\necho '{rustc_out}'\n")).unwrap();
+            fs::write(&cargo, "#!/bin/sh\necho 'cargo 1.90.0'\n").unwrap();
+            for exe in [&rustc, &cargo] {
+                let status = Command::new("chmod")
+                    .args(["755", exe.to_string_lossy().as_ref()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        };
+
+        let proxy_dir = dir.path().join("proxy");
+        fs::create_dir_all(&proxy_dir).unwrap();
+        let rustup = proxy_dir.join("rustup");
+        fs::write(&rustup, "#!/bin/sh\necho 'rustup 1.28.0'\n").unwrap();
+        let status = Command::new("chmod")
+            .args(["755", rustup.to_string_lossy().as_ref()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::os::unix::fs::symlink(&rustup, proxy_dir.join("rustc")).unwrap();
+
+        let v190 = dir.path().join("1.90.0-x86_64-unknown-linux-gnu");
+        make_fake_rust(&v190, "rustc 1.90.0 (1159e78c4 2025-09-14)");
+
+        let resolver = HostToolResolver::new().with_rust_dirs(vec![proxy_dir, v190.clone()]);
+        let resolved = resolver.resolve(ToolKind::Rust, "1.90").unwrap();
+        assert_eq!(resolved.resolved_version, "1.90.0");
+        assert_eq!(resolved.root_dir, fs::canonicalize(&v190).unwrap());
     }
 }

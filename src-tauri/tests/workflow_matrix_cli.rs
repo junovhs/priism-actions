@@ -629,3 +629,140 @@ fn keyhandoff_pinned_workflows_plan_cleanly_and_block_release_write_jobs() {
         "KeyHandoff working tree changed!"
     );
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn workflow_run_download_artifact_rejects_dangling_symlink_escape() {
+    let outside_dir = tempfile::tempdir().expect("outside dir");
+    let escaped_target = outside_dir.path().join("ESCAPED_OUTSIDE_FILE");
+    let escaped_str = escaped_target.to_str().unwrap();
+
+    let wf = format!(
+        r#"name: Symlink Escape Repro
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Produce payload
+        run: |
+          mkdir -p dist
+          printf 'secret-payload\n' > dist/app.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: escape-pkg
+          path: dist/app.bin
+  consume:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Plant dangling symlink
+        run: |
+          mkdir -p fetched/dist
+          ln -s '{escaped_str}' fetched/dist/app.bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: escape-pkg
+          path: fetched
+"#
+    );
+
+    let (repo_dir, sha) = init_temp_git_repo(".github/workflows/ci.yml", &wf);
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+    let artifacts_dir = tempfile::tempdir().expect("artifacts dir");
+
+    let out = run_cli(&[
+        "--workflow-run",
+        "--git",
+        repo_dir.path().to_str().unwrap(),
+        &sha,
+        "--approve",
+        "--state-dir",
+        state_dir.path().to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.path().to_str().unwrap(),
+        "--artifacts-dir",
+        artifacts_dir.path().to_str().unwrap(),
+        "--json",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 on dangling symlink escape; stdout={stdout}; stderr={stderr}"
+    );
+    assert!(
+        !escaped_target.exists(),
+        "CRITICAL: dangling symlink escape created host file at {}!",
+        escaped_target.display()
+    );
+
+    let json: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON: {e}\nstdout={stdout}\nstderr={stderr}"));
+    assert_eq!(json["passed"], false);
+    assert_eq!(json["failure_kind"], "runner");
+    let consume = json["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job_id"] == "consume")
+        .expect("consume job");
+    assert_eq!(consume["status"], "runner_error", "consume job: {consume}");
+    assert_eq!(consume["failure_kind"], "runner");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn workflow_run_host_adapter_never_fakes_non_linux_job_locally() {
+    let wf = r#"name: Windows Host Adapter Guard
+on: [push]
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - run: echo hi
+"#;
+    let (repo_dir, sha) = init_temp_git_repo(".github/workflows/ci.yml", wf);
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let cache_dir = tempfile::tempdir().expect("cache dir");
+
+    let out = run_cli(&[
+        "--workflow-run",
+        "--git",
+        repo_dir.path().to_str().unwrap(),
+        &sha,
+        "--approve",
+        "--host-adapter",
+        "windows=/bin/true",
+        "--state-dir",
+        state_dir.path().to_str().unwrap(),
+        "--cache-dir",
+        cache_dir.path().to_str().unwrap(),
+        "--json",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit 2 (never fake green for windows job on linux); stdout={stdout}; stderr={stderr}"
+    );
+
+    let json: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON: {e}\nstdout={stdout}\nstderr={stderr}"));
+    assert_eq!(json["passed"], false);
+    assert_eq!(json["failure_kind"], "runner");
+    let win_job = &json["jobs"][0];
+    assert_eq!(win_job["job_id"], "win");
+    assert_eq!(win_job["status"], "runner_error", "win job: {win_job}");
+    assert_eq!(win_job["failure_kind"], "runner");
+    let msg = win_job["steps"][0]["output"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("cannot execute 'windows' job 'win' locally"),
+        "unexpected error message: {msg}"
+    );
+}
