@@ -111,15 +111,20 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             // Consume consecutive `**` runs and check if followed by `/`.
             let after_stars = pi + 2;
             let has_slash = after_stars < plen && p[after_stars] == '/';
-            for ti in (0..=tlen).rev() {
-                // `**/` matches zero directory segments (`dp[pi+3][ti]`) OR one char + stay (`dp[pi][ti+1]`).
-                let skip_zero = if has_slash {
-                    dp[pi + 3][ti]
-                } else {
-                    dp[after_stars][ti]
-                };
-                let match_more = ti < tlen && dp[pi][ti + 1];
-                dp[pi][ti] = skip_zero || match_more;
+            if has_slash {
+                // `**/` matches zero directory segments (`dp[pi+3][ti]`) OR
+                // any prefix ending at the literal `/` at `pi + 2` (`dp_any[ti]`).
+                let mut dp_any = vec![false; tlen + 1];
+                for ti in (0..=tlen).rev() {
+                    dp_any[ti] = dp[after_stars][ti] || (ti < tlen && dp_any[ti + 1]);
+                    dp[pi][ti] = dp[pi + 3][ti] || dp_any[ti];
+                }
+            } else {
+                for ti in (0..=tlen).rev() {
+                    let skip_zero = dp[after_stars][ti];
+                    let match_more = ti < tlen && dp[pi][ti + 1];
+                    dp[pi][ti] = skip_zero || match_more;
+                }
             }
         } else if p[pi] == '*' {
             for ti in (0..=tlen).rev() {
@@ -756,5 +761,18 @@ jobs:
         let order = topo_sort_jobs(&p.jobs).unwrap();
         let ids: Vec<&str> = order.iter().map(|&i| p.jobs[i].id.as_str()).collect();
         assert_eq!(ids, vec!["first", "second", "third"]);
+    }
+
+    #[test]
+    fn glob_match_double_star_slash_requires_slash_boundary() {
+        assert!(glob_match("src/**/lib.rs", "src/lib.rs"));
+        assert!(glob_match("src/**/lib.rs", "src/a/b/lib.rs"));
+        assert!(!glob_match("src/**/lib.rs", "src/mylib.rs"));
+        assert!(!glob_match("src/**/lib.rs", "src/x/mylib.rs"));
+
+        assert!(glob_match("**/Cargo.toml", "Cargo.toml"));
+        assert!(glob_match("**/Cargo.toml", "a/Cargo.toml"));
+        assert!(glob_match("**/Cargo.toml", "a/b/Cargo.toml"));
+        assert!(!glob_match("**/Cargo.toml", "fakeCargo.toml"));
     }
 }

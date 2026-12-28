@@ -1987,6 +1987,13 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
         }
     };
 
+    for (idx, event) in events.iter().enumerate() {
+        if event.delivery_id.trim().is_empty() {
+            eprintln!("Event at index {idx} has an empty delivery_id.");
+            return 1;
+        }
+    }
+
     let pinned_request = match &parsed.request {
         workflow::snapshot::SnapshotRequest::GitCommit {
             repo_path,

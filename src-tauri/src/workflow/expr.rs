@@ -314,18 +314,12 @@ impl Expr {
 /// A parsed, validated, bounded `if:` condition expression.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConditionExpr {
-    raw: String,
     ast: Expr,
     has_status_check: bool,
 }
 
 impl ConditionExpr {
-    #[allow(dead_code)]
-    pub fn raw(&self) -> &str {
-        &self.raw
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn has_status_check(&self) -> bool {
         self.has_status_check
     }
@@ -366,7 +360,6 @@ pub fn parse_condition_expr(raw: &str) -> Result<ConditionExpr, String> {
         ));
     }
     Ok(ConditionExpr {
-        raw: raw.to_string(),
         ast,
         has_status_check: parser.has_status_check,
     })
@@ -606,10 +599,10 @@ impl Parser {
 
     fn parse_or(&mut self, depth: usize) -> Result<Expr, String> {
         self.check_depth(depth)?;
-        let mut left = self.parse_and(depth + 1)?;
+        let mut left = self.parse_and(depth)?;
         while matches!(self.peek(), Some(Token::Or)) {
             self.next();
-            let right = self.parse_and(depth + 1)?;
+            let right = self.parse_and(depth)?;
             left = Expr::Binary {
                 op: BinaryOp::Or,
                 left: Box::new(left),
@@ -621,10 +614,10 @@ impl Parser {
 
     fn parse_and(&mut self, depth: usize) -> Result<Expr, String> {
         self.check_depth(depth)?;
-        let mut left = self.parse_equality(depth + 1)?;
+        let mut left = self.parse_equality(depth)?;
         while matches!(self.peek(), Some(Token::And)) {
             self.next();
-            let right = self.parse_equality(depth + 1)?;
+            let right = self.parse_equality(depth)?;
             left = Expr::Binary {
                 op: BinaryOp::And,
                 left: Box::new(left),
@@ -636,7 +629,7 @@ impl Parser {
 
     fn parse_equality(&mut self, depth: usize) -> Result<Expr, String> {
         self.check_depth(depth)?;
-        let mut left = self.parse_comparison(depth + 1)?;
+        let mut left = self.parse_comparison(depth)?;
         loop {
             let op = match self.peek() {
                 Some(Token::Eq) => BinaryOp::Eq,
@@ -644,7 +637,7 @@ impl Parser {
                 _ => break,
             };
             self.next();
-            let right = self.parse_comparison(depth + 1)?;
+            let right = self.parse_comparison(depth)?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -656,7 +649,7 @@ impl Parser {
 
     fn parse_comparison(&mut self, depth: usize) -> Result<Expr, String> {
         self.check_depth(depth)?;
-        let mut left = self.parse_unary(depth + 1)?;
+        let mut left = self.parse_unary(depth)?;
         loop {
             let op = match self.peek() {
                 Some(Token::Lt) => BinaryOp::Lt,
@@ -666,7 +659,7 @@ impl Parser {
                 _ => break,
             };
             self.next();
-            let right = self.parse_unary(depth + 1)?;
+            let right = self.parse_unary(depth)?;
             left = Expr::Binary {
                 op,
                 left: Box::new(left),
@@ -683,7 +676,7 @@ impl Parser {
             let inner = self.parse_unary(depth + 1)?;
             Ok(Expr::Not(Box::new(inner)))
         } else {
-            self.parse_primary(depth + 1)
+            self.parse_primary(depth)
         }
     }
 
@@ -701,7 +694,7 @@ impl Parser {
             Some(Token::Number(n)) => Ok(Expr::Literal(ExprValue::Number(n))),
             Some(Token::Ident(name)) => {
                 if matches!(self.peek(), Some(Token::LParen)) {
-                    self.parse_call(&name, depth + 1)
+                    self.parse_call(&name, depth)
                 } else {
                     let lower = name.to_ascii_lowercase();
                     if !matches!(self.peek(), Some(Token::Dot)) {
@@ -967,6 +960,11 @@ mod tests {
 
     #[test]
     fn enforces_bounds_on_tokens_and_depth() {
+        let nested_ok = parse_condition_expr("(((((github.event_name == 'push')))))").unwrap();
+        let mut ctx = ExprContext::new();
+        ctx.set_github("event_name", "push");
+        assert!(nested_ok.evaluate(&ctx));
+
         let deep = format!("{}true{}", "(".repeat(40), ")".repeat(40));
         assert!(parse_condition_expr(&deep).is_err());
 

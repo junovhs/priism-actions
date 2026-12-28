@@ -666,3 +666,67 @@ jobs:
     assert_eq!(step_status("on failure step"), "passed");
     assert_eq!(step_status("always step"), "passed");
 }
+
+#[test]
+fn workflow_replay_rejects_empty_delivery_id_without_touching_board() {
+    let tmp = TempDir::new().unwrap();
+    let workflow_path = tmp.path().join("ci.yml");
+    fs::write(
+        &workflow_path,
+        r#"
+name: EmptyDelivery
+on: [push]
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#,
+    )
+    .unwrap();
+
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let board_path = state_dir.join("board.json");
+
+    let events_path = write_json_file(
+        tmp.path(),
+        "events.json",
+        &json!([
+            {
+                "delivery_id": "valid-first",
+                "event": "push",
+                "repository": "acme/repo",
+                "sha": "1111111111111111111111111111111111111111",
+                "ref_name": "refs/heads/main"
+            },
+            {
+                "delivery_id": "   ",
+                "event": "push",
+                "repository": "acme/repo",
+                "sha": "2222222222222222222222222222222222222222",
+                "ref_name": "refs/heads/main"
+            }
+        ]),
+    );
+
+    let out = run_replay_cli(&[
+        "--file",
+        workflow_path.to_str().unwrap(),
+        "--events",
+        events_path.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("delivery_id"),
+        "expected delivery_id error in stderr, got: {stderr}"
+    );
+    assert!(
+        !board_path.exists(),
+        "board.json must not be created when an event has an empty delivery_id"
+    );
+}

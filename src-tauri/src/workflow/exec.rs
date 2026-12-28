@@ -298,6 +298,10 @@ fn build_expr_context(
             (event.ref_name.clone(), tag.to_owned(), "tag")
         } else if let Some(branch) = event.ref_name.strip_prefix("refs/heads/") {
             (event.ref_name.clone(), branch.to_owned(), "branch")
+        } else if let Some(pr_ref) = event.ref_name.strip_prefix("refs/pull/") {
+            (event.ref_name.clone(), pr_ref.to_owned(), "branch")
+        } else if event.ref_name.starts_with("refs/") {
+            (event.ref_name.clone(), event.ref_name.clone(), "branch")
         } else if !event.ref_name.is_empty() {
             (
                 format!("refs/heads/{}", event.ref_name),
@@ -322,8 +326,10 @@ fn build_expr_context(
     for (k, v) in &event.inputs {
         ctx.set_input(k, v);
     }
-    for (k, v) in needs_results {
-        ctx.set_need_result(k, v);
+    for dep_id in &job.needs {
+        if let Some(result) = needs_results.get(dep_id) {
+            ctx.set_need_result(dep_id, result);
+        }
     }
     for (k, v) in &plan.env {
         ctx.set_env(k, v);
@@ -1426,6 +1432,110 @@ jobs:
         assert_eq!(decisions[1].job_id, "downstream");
         assert!(!decisions[1].will_run);
         assert_eq!(decisions[2].job_id, "always_job");
+        assert!(decisions[2].will_run);
+    }
+
+    #[test]
+    fn build_expr_context_preserves_pull_request_refs_and_other_full_refs() {
+        let yaml = r#"
+name: PrRef
+on: [pull_request]
+jobs:
+  check_pr:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/pull/7/merge' && startsWith(github.ref, 'refs/pull/') && github.ref_name == '7/merge'
+    steps:
+      - run: echo pr
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let pr_event = WorkflowEvent {
+            event: EventKind::PullRequest,
+            ref_name: "refs/pull/7/merge".to_owned(),
+            ..WorkflowEvent::default()
+        };
+        let decisions = evaluate_event_job_decisions(&plan, &pr_event);
+        assert_eq!(decisions.len(), 1);
+        assert!(decisions[0].will_run, "reason: {}", decisions[0].reason);
+
+        let ctx = build_expr_context(
+            &plan,
+            &plan.jobs[0],
+            &pr_event,
+            &BTreeMap::new(),
+            "success",
+            None,
+        );
+        assert_eq!(
+            ctx.github.get("ref").map(String::as_str),
+            Some("refs/pull/7/merge")
+        );
+        assert_eq!(
+            ctx.github.get("ref_name").map(String::as_str),
+            Some("7/merge")
+        );
+
+        let other_ref_event = WorkflowEvent {
+            event: EventKind::Push,
+            ref_name: "refs/remotes/origin/main".to_owned(),
+            ..WorkflowEvent::default()
+        };
+        let other_ctx = build_expr_context(
+            &plan,
+            &plan.jobs[0],
+            &other_ref_event,
+            &BTreeMap::new(),
+            "success",
+            None,
+        );
+        assert_eq!(
+            other_ctx.github.get("ref").map(String::as_str),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(
+            other_ctx.github.get("ref_name").map(String::as_str),
+            Some("refs/remotes/origin/main")
+        );
+    }
+
+    #[test]
+    fn independent_job_cannot_observe_unrelated_sibling_needs_result() {
+        let yaml = r#"
+name: NeedsIsolation
+on: [push]
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+  b_no_needs:
+    runs-on: ubuntu-latest
+    if: needs.a.result == 'success'
+    steps:
+      - run: echo should not run
+  c_with_needs:
+    runs-on: ubuntu-latest
+    needs: [a]
+    if: needs.a.result == 'success'
+    steps:
+      - run: echo should run
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let event = WorkflowEvent {
+            event: EventKind::Push,
+            ref_name: "refs/heads/main".to_owned(),
+            ..WorkflowEvent::default()
+        };
+        let decisions = evaluate_event_job_decisions(&plan, &event);
+        assert_eq!(decisions.len(), 3);
+        assert_eq!(decisions[0].job_id, "a");
+        assert!(decisions[0].will_run);
+        assert_eq!(decisions[1].job_id, "b_no_needs");
+        assert!(!decisions[1].will_run);
+        assert_eq!(decisions[2].job_id, "c_with_needs");
         assert!(decisions[2].will_run);
     }
 }
