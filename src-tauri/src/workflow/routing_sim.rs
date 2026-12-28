@@ -84,7 +84,7 @@ pub fn simulate_routing(
 }
 
 /// Simulates dual-backend routing across GitHub Hosted (from the actual YAML on disk)
-/// and Priism Local (from `routing_table`, `availability`, and `check_new_delivery`).
+/// and Priism Actions (from `routing_table`, `availability`, and `check_new_delivery`).
 ///
 /// Validates that every event has a non-empty `delivery_id` before invoking `check_new_delivery`.
 pub fn simulate_routing_with_dedup(
@@ -447,7 +447,7 @@ jobs:
             assert_eq!(j.total_runs, 1);
         }
 
-        // Apply switch moving `lint` to Priism local while keeping `unit` on GitHub.
+        // Apply switch moving `lint` to Priism Actions while keeping `unit` on GitHub.
         let plan =
             preview_migration(&wf_str, sample_workflow(), &["lint".to_string()], &[]).unwrap();
         assert!(plan.safe_to_apply);

@@ -1,7 +1,7 @@
 ; Going online adds this entry, so the worker starts at sign-in.
 !define PRIISM_RUN "Software\Microsoft\Windows\CurrentVersion\Run"
 
-; The worker has no window, so Windows cannot ask it to close. Priism can.
+; The worker has no window, so Windows cannot ask it to close. Priism Actions can.
 !macro PRIISM_STOP_WORKER
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --stop-worker'

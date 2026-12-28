@@ -15,7 +15,7 @@ Build on the target OS with GitHub CLI, the Tauri build prerequisites, Rust and 
 ## Getting started on Linux
 
 1. Install the amd64 Debian package, or build from source below. Open **Priism Actions**. The app uses the active github.com account in GitHub CLI. If needed, click **Sign in with GitHub**, finish the terminal and browser flow, then click **Refresh account**.
-2. Your username appears automatically. Enter an organization you belong to instead, or type `owner/repository` to watch just one project. Priism watches one scope at a time.
+2. Your username appears automatically. Enter an organization you belong to instead, or type `owner/repository` to watch just one project. Priism Actions watches one scope at a time.
 3. Pick a Linux limit. One CPU equivalent and 1 GiB of memory is the starting point. Choose automatic checks. The default runs built-in source checks only.
 4. Click **Go online**. The first scan records the current commits. It does not download every project. Use the repository search to run an immediate check. Expand any result to see its output.
 5. Close the window. The service stays online and starts with the user session. **Pause & edit** stops the service and disables automatic startup. To migrate to an organization, pause, replace the username with the organization name and go online again. Switching scope replaces the local watch list and history.
@@ -49,10 +49,10 @@ priism-actions --workflow-migrate rollback --workflow-file .github/workflows/ci.
 
 These commands edit the file on your disk only. Nothing changes on GitHub until you commit and push it.
 
-- The moved job gets an `if: false` guard with a `priism-actions:routed=local` comment. GitHub skips it. Priism reads the comment, restores the original condition and runs that job. Once a workflow has a moved job, Priism runs only the moved ones.
-- If your computer is off, the job waits. When it is back, Priism checks the latest commit. It never falls back to GitHub.
-- List every required status check with `--required-check`. Priism cannot look them up. GitHub counts a skipped job as successful, so moving a required check would let pull requests merge untested. Priism refuses.
-- Priism also refuses deployments, jobs that use secrets or write permissions, and jobs whose `needs` would be split between GitHub and your computer.
+- The moved job gets an `if: false` guard with a `priism-actions:routed=local` comment. GitHub skips it. Priism Actions reads the comment, restores the original condition and runs that job. Once a workflow has a moved job, Priism Actions runs only the moved ones.
+- If your computer is off, the job waits. When it is back, Priism Actions checks the latest commit. It never falls back to GitHub.
+- List every required status check with `--required-check`. Priism Actions cannot look them up. GitHub counts a skipped job as successful, so moving a required check would let pull requests merge untested. Priism Actions refuses.
+- Priism Actions also refuses deployments, jobs that use secrets or write permissions, and jobs whose `needs` would be split between GitHub and your computer.
 - Rollback restores the original file exactly. It refuses if the file has changed since the switch.
 
 ## Reviewing GitHub Actions usage
@@ -99,7 +99,7 @@ export PRIISM_WINDOWS_UNIT=windows-build.service
 exec "$HOME/.config/priism-actions/windows-ssh" "$@"
 ```
 
-If the VM has an idle shutdown timer, have it treat a held lock at `$XDG_RUNTIME_DIR/priism-actions-windows.lock` as activity. The adapter waits up to three minutes for SSH. The host stops waiting after 15 minutes. A broken SSH connection or host shutdown can leave a process or directory in the guest. Check it before retrying. Priism does not automatically replay interrupted Windows jobs.
+If the VM has an idle shutdown timer, have it treat a held lock at `$XDG_RUNTIME_DIR/priism-actions-windows.lock` as activity. The adapter waits up to three minutes for SSH. The host stops waiting after 15 minutes. A broken SSH connection or host shutdown can leave a process or directory in the guest. Check it before retrying. Priism Actions does not automatically replay interrupted Windows jobs.
 
 ## Reliability and privacy
 

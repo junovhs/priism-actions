@@ -20,7 +20,7 @@ pub struct ResourceLimits {
 }
 
 impl ResourceLimits {
-    /// Maps legacy Priism Runner resource levels (0, 1, 2) to concrete limits.
+    /// Maps the app's older resource levels (0, 1, 2) to concrete limits.
     /// Higher indices are clamped to level 2.
     #[allow(dead_code)] // Legacy runner level mapping; wired in ISS-17.
     pub fn from_level(level: usize) -> Self {

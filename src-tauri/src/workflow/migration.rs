@@ -137,7 +137,7 @@ pub struct MigrationPlan {
     pub moved_entries: Vec<MovedJobEntry>,
 }
 
-/// Generates a surgical, read-only migration plan for moving `selected_jobs` to Priism local.
+/// Generates a surgical, read-only migration plan for moving `selected_jobs` to Priism Actions.
 ///
 /// Re-parses the patched YAML to verify syntax validity before returning.
 pub fn preview_migration(
@@ -571,7 +571,7 @@ fn analyze_migration_safety(
                 blocking: false,
                 job_id: None,
                 message: format!(
-                    "Workflow uses unsupported trigger '{event_name}' that Priism does not handle."
+                    "Workflow uses unsupported trigger '{event_name}' that Priism Actions does not handle."
                 ),
             });
         }
@@ -650,7 +650,7 @@ fn analyze_migration_safety(
             });
         }
 
-        // Priism cannot see the results of jobs that stay on GitHub.
+        // Priism Actions cannot see the results of jobs that stay on GitHub.
         let unmoved: BTreeSet<&str> = matching_jobs
             .iter()
             .flat_map(|j| j.needs.iter())
@@ -668,7 +668,7 @@ fn analyze_migration_safety(
                 blocking: true,
                 job_id: Some(job_id.clone()),
                 message: format!(
-                    "Job '{job_id}' needs job(s) that stay on GitHub: {}. Priism cannot see their results, so it would never run. Move both or leave both.",
+                    "Job '{job_id}' needs job(s) that stay on GitHub: {}. Priism Actions cannot see their results, so it would never run. Move both or leave both.",
                     unmoved.into_iter().collect::<Vec<_>>().join(", ")
                 ),
             });
@@ -1026,7 +1026,7 @@ fn encode_yaml_scalar(value: &str) -> String {
 /// What the local runner should execute for a committed workflow.
 ///
 /// The guard comment in the YAML is the routing record. It travels with the commit, so
-/// GitHub and every Priism machine agree on who owns a job without sharing any state.
+/// GitHub and every Priism Actions machine agree on who owns a job without sharing any state.
 /// Returns the YAML with each guarded job's original condition restored, plus the ids of
 /// those jobs. A guard that no longer starts with `false` runs on GitHub, so it is not local.
 pub fn local_view(yaml: &str) -> (String, Vec<String>) {
@@ -1121,7 +1121,7 @@ fn patch_workflow_yaml(
                     if unquote_yaml_key(key) == "if" {
                         if line.text.contains(ROUTED_LOCAL_MARKER) {
                             return Err(format!(
-                                "Job '{job_id}' is already routed to Priism local ({ROUTED_LOCAL_MARKER}); refusing to double-patch."
+                                "Job '{job_id}' is already routed to Priism Actions ({ROUTED_LOCAL_MARKER}); refusing to double-patch."
                             ));
                         }
                         let raw_cond = strip_inline_comment(rest).trim();

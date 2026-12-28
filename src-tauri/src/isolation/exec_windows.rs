@@ -137,12 +137,14 @@ impl StepRunner for WindowsStepRunner {
                 resolved_version: t.resolved_version.clone(),
             })
             .collect();
+        let mut pwsh = None;
         for step in &job.steps {
             if let StepKind::Run(run) = &step.kind {
-                if let Err(err) = find_shell(&run.shell) {
-                    if !missing.contains(&err) {
-                        missing.push(err);
-                    }
+                match find_shell(&run.shell) {
+                    Ok(path) if run.shell == "pwsh" => pwsh = Some(path),
+                    Ok(_) => {}
+                    Err(err) if missing.contains(&err) => {}
+                    Err(err) => missing.push(err),
                 }
             }
         }
@@ -158,6 +160,10 @@ impl StepRunner for WindowsStepRunner {
             return Err(missing.join("\n"));
         }
 
+        let pwsh = pwsh
+            .map(|path| unpackaged_pwsh(path, &options.cache_root))
+            .transpose()?;
+
         let temp_root = plain_path(
             fs::canonicalize(std::env::temp_dir())
                 .map_err(|e| format!("Failed to open the temporary folder: {e}"))?,
@@ -170,6 +176,7 @@ impl StepRunner for WindowsStepRunner {
             cache: JobCacheLayout::for_job(&options.cache_root, scope, &job.id)?,
             limits: effective_limits.clone(),
             tools,
+            pwsh,
             store: match &options.artifacts_dir {
                 Some(dir) => Some(ArtifactStore::new(dir.clone())?),
                 None => None,
@@ -198,6 +205,7 @@ struct WindowsJobSession {
     cache: JobCacheLayout,
     limits: ResourceLimits,
     tools: Vec<ResolvedTool>,
+    pwsh: Option<PathBuf>,
     store: Option<ArtifactStore>,
     uploaded: Vec<ArtifactRecord>,
     resolved_tools: Vec<ResolvedToolSummary>,
@@ -318,7 +326,7 @@ impl WindowsJobSession {
         if let Some(git) = git_root() {
             path.push(git.join("cmd"));
         }
-        if let Ok(pwsh) = find_shell("pwsh") {
+        if let Some(pwsh) = &self.pwsh {
             path.extend(pwsh.parent().map(Path::to_path_buf));
         }
         let system = system32();
@@ -381,7 +389,7 @@ impl WindowsJobSession {
             ));
         }
         let script = self.dir("scripts").join(format!("step-{}", step.index));
-        let mut cmd = match shell_command(&run.shell, &run.command, &script) {
+        let mut cmd = match shell_command(&run.shell, self.pwsh.as_deref(), &run.command, &script) {
             Ok(cmd) => cmd,
             Err(err) => return runner_error(err),
         };
@@ -467,9 +475,71 @@ fn find_shell(shell: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// PowerShell from the Store or winget is a packaged app. Windows starts a
+/// packaged app's children outside the job it runs in, so they would escape the
+/// limits and outlive the step. The same files outside the package behave.
+fn unpackaged_pwsh(found: PathBuf, cache_root: &Path) -> Result<PathBuf, String> {
+    if !found.components().any(|c| c.as_os_str() == "WindowsApps") {
+        return Ok(found);
+    }
+    let fail = |e: io::Error| format!("Failed to prepare PowerShell 7: {e}");
+    let asked = Command::new(&found)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$PSHOME",
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(fail)?;
+    let source = PathBuf::from(String::from_utf8_lossy(&asked.stdout).trim());
+    let Some(version) = source
+        .file_name()
+        .filter(|_| source.join("pwsh.exe").is_file())
+    else {
+        return Err("Failed to prepare PowerShell 7: its files were not found.".to_owned());
+    };
+    let tools = cache_root.join("tools");
+    let ready = tools.join(version);
+    if !ready.join("pwsh.exe").is_file() {
+        ensure_private_dir(&tools)?;
+        // Copy aside first, so an interrupted copy is never used.
+        let staged = tempfile::tempdir_in(&tools).map_err(fail)?;
+        copy_tree(&source, &staged.path().join("pwsh")).map_err(fail)?;
+        fs::rename(staged.path().join("pwsh"), &ready).map_err(fail)?;
+    }
+    let ready = fs::canonicalize(ready.join("pwsh.exe")).map_err(fail)?;
+    Ok(plain_path(ready))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes the step to a script file and starts it the way GitHub's runner does.
-fn shell_command(shell: &str, command: &str, script: &Path) -> Result<Command, String> {
-    let exe = find_shell(shell)?;
+fn shell_command(
+    shell: &str,
+    pwsh: Option<&Path>,
+    command: &str,
+    script: &Path,
+) -> Result<Command, String> {
+    let exe = match (shell, pwsh) {
+        ("pwsh", Some(path)) => path.to_path_buf(),
+        _ => find_shell(shell)?,
+    };
     let mut cmd = Command::new(exe);
     let (path, text) = match shell {
         "pwsh" | "powershell" => {
@@ -509,7 +579,7 @@ fn shell_command(shell: &str, command: &str, script: &Path) -> Result<Command, S
 }
 
 /// A Job Object. Closing it ends every process still inside it, so nothing
-/// outlives the step even if Priism itself is killed.
+/// outlives the step even if Priism Actions itself is killed.
 struct ProcessJob(OwnedHandle);
 
 fn check(ok: i32) -> io::Result<()> {
@@ -842,7 +912,7 @@ jobs:
         assert!(steps[2].output.contains("\"quoted & kept\" hello"), "{log}");
         assert!(steps[3].output.starts_with('1'), "{log}");
         assert_eq!(result.artifacts.len(), 1, "{log}");
-        // `pipefail` is on, as on GitHub, and a project failure is not Priism's.
+        // `pipefail` is on, as on GitHub, and a project failure is not a runner failure.
         assert_eq!(steps[5].status, StepStatus::Failed, "{log}");
         assert_eq!(steps[5].failure_kind, Some(FailureKind::Project));
         assert!(!steps[5].output.contains("unreachable"), "{log}");
@@ -897,6 +967,23 @@ jobs:
         assert!(!is_running(&pid(&stopped)));
     }
 
+    /// Only proves something where PowerShell 7 is the packaged kind.
+    #[test]
+    fn packaged_powershell_leaves_no_processes_behind() {
+        let Ok(found) = find_shell("pwsh") else {
+            eprintln!("skipped: PowerShell 7 is not installed");
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let pwsh = unpackaged_pwsh(found, cache.path()).unwrap();
+        let mut cmd = Command::new(&pwsh);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command"]).arg("$p = Start-Process ping -ArgumentList '-n','60','127.0.0.1' -PassThru -WindowStyle Hidden; \"pid=$($p.Id)\"");
+        let outcome = run_in_job(cmd, &ResourceLimits::workflow_default(), 60);
+        assert_eq!(outcome.status, StepStatus::Passed, "{outcome:?}");
+        let pid = outcome.output.split("pid=").nth(1).unwrap().trim();
+        assert!(!is_running(pid), "{outcome:?}");
+    }
+
     #[test]
     fn enforces_memory_and_process_limits() {
         let limits = ResourceLimits {
@@ -908,7 +995,10 @@ jobs:
         let hungry = "$ErrorActionPreference='stop'; $a = New-Object byte[] 400MB; 'got it'";
         let outcome = run_in_job(powershell(hungry), &limits, 60);
         assert_eq!(outcome.status, StepStatus::Failed, "{outcome:?}");
-        assert!(outcome.output.contains("256 MiB memory limit"), "{outcome:?}");
+        assert!(
+            outcome.output.contains("256 MiB memory limit"),
+            "{outcome:?}"
+        );
 
         let many = "$n = 0; 1..30 | % { try { Start-Process ping -ArgumentList '-n','30','127.0.0.1' -WindowStyle Hidden -ErrorAction Stop; $n++ } catch {} }; \"started=$n\"";
         let outcome = run_in_job(powershell(many), &limits, 60);

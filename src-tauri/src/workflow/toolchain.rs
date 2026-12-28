@@ -228,6 +228,10 @@ impl HostToolResolver {
             }
         }
 
+        // Store apps start their children outside the caller's job limits.
+        #[cfg(windows)]
+        dirs.retain(|dir| !dir.components().any(|c| c.as_os_str() == "WindowsApps"));
+
         // 5. System prefixes
         dirs.push(PathBuf::from("/usr/local"));
         dirs.push(PathBuf::from("/usr"));
