@@ -67,6 +67,18 @@ It reads the last 30 days of run history and shows runs, triggers and measured t
 
 It also points out patterns worth a look, with links to the runs: automated commits that keep starting another workflow, repeat runs on files that already passed, two workflows running the same steps, scheduled runs with nothing new, and workflows that almost always fail. Being busy is not a reason to be listed. It never changes anything on GitHub. It makes about one request per run, so a busy account takes a few minutes.
 
+## Windows jobs on Windows
+
+On Windows 11, `--workflow-run` runs a workflow's Windows jobs directly on this computer:
+
+```sh
+priism-actions --workflow-run --git PATH REVISION --job JOB --unsandboxed --approve
+```
+
+**These jobs are not sandboxed.** They run as your Windows account and can reach your files and the network, so `--unsandboxed` is required. Only use it for projects you trust. Each step gets CPU, memory, process and time limits, and anything it leaves running is ended. The job works in a temporary checkout with a temporary profile folder, and your environment variables stay out of it.
+
+Steps use PowerShell 7 unless the workflow names another shell, as on GitHub. `powershell`, `cmd`, `bash` and `sh` also work. Bash comes from Git for Windows. Install the Python, Node and Rust versions the workflow asks for. If one is missing, the job stops before it starts and lists it. Linux and macOS jobs in the same workflow are reported as having no host here.
+
 ## Optional Windows VM
 
 Windows runs are manual. They require a trusted guest with OpenSSH, tar and a writable home directory. The guest uses its own CPU and memory settings and may have network access and persistent credentials. It does not get the Linux sandbox. **Only approve trusted Windows commits.**

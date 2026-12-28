@@ -981,7 +981,18 @@ fn validate_expanded_job(job: &mut JobPlan, diagnostics: &mut Vec<Diagnostic>) {
 
     // Validate shell compatibility with resolved host_os and re-sync tool_setups.
     let mut new_setups = Vec::new();
-    for step in &job.steps {
+    let default_shell = job
+        .defaults
+        .shell
+        .clone()
+        .unwrap_or_else(|| default_shell_on(job.runner.host_os).to_owned());
+    for step in &mut job.steps {
+        if let StepKind::Run(run) = &mut step.kind {
+            run.shell = run
+                .explicit_shell
+                .clone()
+                .unwrap_or_else(|| default_shell.clone());
+        }
         if let Some(ref cond) = step.condition {
             if let Err(err) = expr::parse_condition_expr(cond) {
                 diagnostics.push(Diagnostic {
@@ -1029,15 +1040,24 @@ fn validate_expanded_job(job: &mut JobPlan, diagnostics: &mut Vec<Diagnostic>) {
 pub fn is_shell_supported_on(shell: &str, host_os: HostOs) -> bool {
     match shell {
         "bash" | "sh" => true,
-        "pwsh" => host_os == HostOs::Windows,
+        "pwsh" | "powershell" | "cmd" => host_os == HostOs::Windows,
         _ => false,
     }
 }
 
+/// The shell GitHub uses when a workflow names none.
+pub fn default_shell_on(host_os: HostOs) -> &'static str {
+    if host_os == HostOs::Windows {
+        "pwsh"
+    } else {
+        "bash"
+    }
+}
+
 pub fn unsupported_shell_message(shell: &str, host_os: HostOs) -> String {
-    if shell == "pwsh" {
+    if matches!(shell, "pwsh" | "powershell" | "cmd") {
         format!(
-            "Unsupported shell 'pwsh' on host OS '{}'; 'pwsh' is only supported on Windows.",
+            "Unsupported shell '{shell}' on host OS '{}'; '{shell}' is only supported on Windows.",
             match host_os {
                 HostOs::Linux => "linux",
                 HostOs::Windows => "windows",
@@ -1047,7 +1067,7 @@ pub fn unsupported_shell_message(shell: &str, host_os: HostOs) -> String {
         )
     } else {
         format!(
-            "Unsupported shell '{shell}'; only 'bash', 'sh', and 'pwsh' (Windows) are supported."
+            "Unsupported shell '{shell}'; only 'bash', 'sh', and on Windows 'pwsh', 'powershell' and 'cmd' are supported."
         )
     }
 }

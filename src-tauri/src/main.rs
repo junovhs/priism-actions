@@ -1,9 +1,9 @@
-mod usage;
 mod github;
 mod isolation;
 mod runner;
 #[cfg(any(test, not(target_os = "linux")))]
 mod source;
+mod usage;
 mod workflow;
 use std::process::Command;
 #[cfg(target_os = "linux")]
@@ -947,7 +947,7 @@ fn run_workflow_prep_cli(args: &[String]) -> i32 {
 }
 
 fn workflow_run_usage() -> &'static str {
-    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--job <ID>]... [--browser-profile] [--playwright-dir <DIR>] [--artifacts-dir <DIR>] [--host-adapter <os>=<path>]... [--approve] [--allow-network] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
+    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--job <ID>]... [--browser-profile] [--playwright-dir <DIR>] [--artifacts-dir <DIR>] [--host-adapter <os>=<path>]... [--approve] [--allow-network] [--unsandboxed] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
 }
 
 struct WorkflowRunArgs {
@@ -961,6 +961,7 @@ struct WorkflowRunArgs {
     host_adapters: std::collections::BTreeMap<String, String>,
     approve: bool,
     allow_network: bool,
+    allow_unsandboxed: bool,
     state_dir: Option<std::path::PathBuf>,
     cache_dir: Option<std::path::PathBuf>,
     limits: workflow::limits::ResourceLimits,
@@ -978,6 +979,7 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
         std::collections::BTreeMap::new();
     let mut approve = false;
     let mut allow_network = false;
+    let mut allow_unsandboxed = false;
     let mut state_dir: Option<std::path::PathBuf> = None;
     let mut cache_dir: Option<std::path::PathBuf> = None;
     let mut limits = workflow::limits::ResourceLimits::workflow_default();
@@ -1123,6 +1125,10 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
                 approve = true;
                 i += 1;
             }
+            "--unsandboxed" => {
+                allow_unsandboxed = true;
+                i += 1;
+            }
             "--allow-network" => {
                 if allow_network {
                     return Err(format!(
@@ -1263,6 +1269,7 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
         host_adapters,
         approve,
         allow_network,
+        allow_unsandboxed,
         state_dir,
         cache_dir,
         limits,
@@ -1384,6 +1391,7 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
         allow_network_prep: parsed.allow_network,
+        allow_unsandboxed: parsed.allow_unsandboxed,
         limits: Some(parsed.limits),
         selected_jobs: parsed.selected_jobs,
         browser: parsed.browser.enabled.then_some(parsed.browser),
@@ -1725,7 +1733,7 @@ fn run_workflow_compare_cli(args: &[String]) -> i32 {
 }
 
 fn workflow_replay_usage() -> &'static str {
-    "Usage: priism-actions --workflow-replay (--git <REPO> <REV> [--workflow <PATH>] | --file <YAML>) --events <EVENTS_JSON> [--state-dir <DIR>] [--execute] [--approve] [--allow-network] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
+    "Usage: priism-actions --workflow-replay (--git <REPO> <REV> [--workflow <PATH>] | --file <YAML>) --events <EVENTS_JSON> [--state-dir <DIR>] [--execute] [--approve] [--allow-network] [--unsandboxed] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
 }
 
 struct WorkflowReplayArgs {
@@ -1736,6 +1744,7 @@ struct WorkflowReplayArgs {
     execute: bool,
     approve: bool,
     allow_network: bool,
+    allow_unsandboxed: bool,
     cache_dir: Option<std::path::PathBuf>,
     limits: workflow::limits::ResourceLimits,
     json: bool,
@@ -1749,6 +1758,7 @@ fn parse_workflow_replay_args(args: &[String]) -> Result<WorkflowReplayArgs> {
     let mut execute = false;
     let mut approve = false;
     let mut allow_network = false;
+    let mut allow_unsandboxed = false;
     let mut cache_dir: Option<std::path::PathBuf> = None;
     let mut limits = workflow::limits::ResourceLimits::workflow_default();
     let mut seen_cpu = false;
@@ -1860,6 +1870,10 @@ fn parse_workflow_replay_args(args: &[String]) -> Result<WorkflowReplayArgs> {
                     ));
                 }
                 approve = true;
+                i += 1;
+            }
+            "--unsandboxed" => {
+                allow_unsandboxed = true;
                 i += 1;
             }
             "--allow-network" => {
@@ -2022,6 +2036,7 @@ fn parse_workflow_replay_args(args: &[String]) -> Result<WorkflowReplayArgs> {
         execute,
         approve,
         allow_network,
+        allow_unsandboxed,
         cache_dir,
         limits,
         json,
@@ -2189,6 +2204,7 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
         };
         let options = workflow::exec::ExecOptions {
             allow_network_prep: parsed.allow_network,
+            allow_unsandboxed: parsed.allow_unsandboxed,
             limits: parsed.limits.clone(),
             cache_root,
             selected_jobs: selected_jobs.clone(),

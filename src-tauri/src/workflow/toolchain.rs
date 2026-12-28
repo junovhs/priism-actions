@@ -192,6 +192,33 @@ impl HostToolResolver {
             }
         }
 
+        #[cfg(windows)]
+        {
+            if let Some(local) = dirs::data_local_dir() {
+                match kind {
+                    ToolKind::Python => push_child_dirs(&mut dirs, &local.join("Programs/Python")),
+                    ToolKind::Node => {
+                        push_child_dirs(&mut dirs, &local.join("Volta/tools/image/node"))
+                    }
+                    ToolKind::Rust => {}
+                }
+            }
+            if let Some(roaming) = dirs::config_dir() {
+                match kind {
+                    ToolKind::Python => push_child_dirs(&mut dirs, &roaming.join("uv/python")),
+                    ToolKind::Node => {
+                        push_child_dirs(&mut dirs, &roaming.join("nvm"));
+                        push_nested_dirs(
+                            &mut dirs,
+                            &roaming.join("fnm/node-versions"),
+                            "installation",
+                        );
+                    }
+                    ToolKind::Rust => {}
+                }
+            }
+        }
+
         // 4. PATH entries
         if let Some(path_var) = std::env::var_os("PATH") {
             for entry in std::env::split_paths(&path_var) {
@@ -256,7 +283,7 @@ fn is_rustup_proxy(canonical: &Path) -> bool {
     matches!(
         canonical.file_name().and_then(|n| n.to_str()),
         Some("rustup" | "rustup.exe")
-    )
+    ) || canonical.with_file_name("rustup.exe").is_file() // Windows proxies are copies, not links.
 }
 
 fn resolve_rust_from_dirs(requested: &str, dirs: &[PathBuf]) -> Result<ResolvedTool, String> {
@@ -309,6 +336,10 @@ fn resolve_rust_from_dirs(requested: &str, dirs: &[PathBuf]) -> Result<ResolvedT
                     available.insert(ver_str.clone());
                 }
 
+                // GitHub's Windows runners use the MSVC toolchain.
+                if cfg!(windows) && dir_name.ends_with("-gnu") && !lower_req.contains("gnu") {
+                    continue;
+                }
                 let package_manager_rel = find_package_manager_rel(ToolKind::Rust, &root_dir);
                 let is_system_usr = root_dir == Path::new("/usr");
                 let candidate = ResolvedTool {

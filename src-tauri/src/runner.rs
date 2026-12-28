@@ -44,7 +44,11 @@ fn windows() -> PathBuf {
     home().join(".config/priism-actions/windows")
 }
 pub(super) fn project_names(scope: &str) -> Result<Vec<String>> {
-    Ok(discover(scope)?.projects.into_iter().map(|r| r.name).collect())
+    Ok(discover(scope)?
+        .projects
+        .into_iter()
+        .map(|r| r.name)
+        .collect())
 }
 pub(super) fn job_slot() -> Result<Option<fs::File>> {
     init()?;
@@ -119,6 +123,8 @@ pub(super) struct LocalSnapshotRef {
     pub cache_dir: Option<String>,
     #[serde(default)]
     pub allow_network_prep: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unsandboxed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::workflow::limits::ResourceLimits>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1239,6 +1245,7 @@ mod tests {
             workflow_path: ".github/workflows/ci.yml".into(),
             cache_dir: None,
             allow_network_prep,
+            allow_unsandboxed: false,
             limits: None,
             selected_jobs: None,
             browser: None,

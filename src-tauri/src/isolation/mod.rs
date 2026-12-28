@@ -12,8 +12,12 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "linux", windows))]
+mod exec_common;
 #[cfg(target_os = "linux")]
 mod exec_linux;
+#[cfg(windows)]
+mod exec_windows;
 pub mod hosts;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -233,10 +237,10 @@ pub fn default_backend() -> Box<dyn IsolationBackend> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 struct UnsupportedStepRunner;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl crate::workflow::exec::StepRunner for UnsupportedStepRunner {
     fn open_job(
         &self,
@@ -247,7 +251,7 @@ impl crate::workflow::exec::StepRunner for UnsupportedStepRunner {
         _effective_limits: &ResourceLimits,
         _options: &crate::workflow::exec::ExecOptions,
     ) -> Result<Box<dyn crate::workflow::exec::JobSession>, String> {
-        Err("Isolated workflow execution is only supported on Linux hosts.".to_owned())
+        Err("Isolated workflow execution is only supported on Linux and Windows hosts.".to_owned())
     }
 }
 
@@ -256,7 +260,11 @@ pub fn default_step_runner() -> Box<dyn crate::workflow::exec::StepRunner> {
     {
         Box::new(exec_linux::LinuxStepRunner)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Box::new(exec_windows::WindowsStepRunner)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Box::new(UnsupportedStepRunner)
     }

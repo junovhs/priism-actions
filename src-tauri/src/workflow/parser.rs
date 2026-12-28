@@ -1117,7 +1117,7 @@ fn parse_defaults(
                     Some(s) => {
                         check_expression(&s, &field_path, job_id, None, diagnostics);
                         let allowed = if job_id.is_some() {
-                            s == "bash" || s == "sh" || s == "pwsh"
+                            matches!(s.as_str(), "bash" | "sh" | "pwsh" | "powershell" | "cmd")
                         } else {
                             s == "bash" || s == "sh"
                         };
@@ -2056,7 +2056,7 @@ fn parse_step(
             let shell = explicit_shell
                 .clone()
                 .or_else(|| job_defaults.shell.clone())
-                .unwrap_or_else(|| "bash".to_string());
+                .unwrap_or_else(|| matrix::default_shell_on(host_os).to_string());
             if let Some(ref s) = explicit_shell {
                 if !allow_matrix_expr && !matrix::is_shell_supported_on(s, host_os) {
                     push_error(

@@ -97,6 +97,8 @@ pub struct WorkflowRunResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecOptions {
     pub allow_network_prep: bool,
+    /// Lets Windows jobs run natively, without a network or file sandbox.
+    pub allow_unsandboxed: bool,
     pub limits: ResourceLimits,
     pub cache_root: PathBuf,
     pub selected_jobs: Option<Vec<String>>,
@@ -1086,6 +1088,7 @@ mod tests {
     fn default_opts() -> ExecOptions {
         ExecOptions {
             allow_network_prep: false,
+            allow_unsandboxed: false,
             limits: ResourceLimits::workflow_default(),
             cache_root: PathBuf::from("/tmp/fake-cache"),
             selected_jobs: None,

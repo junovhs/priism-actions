@@ -1,9 +1,9 @@
 use super::*;
 use crate::workflow::exec::{execute_workflow_plan, format_run_text, ExecOptions, StepRunner};
 use crate::workflow::limits::ResourceLimits;
+use crate::workflow::snapshot::SnapshotRequest;
 #[cfg(any(test, target_os = "linux"))]
 use crate::workflow::snapshot::DEFAULT_WORKFLOW_PATH;
-use crate::workflow::snapshot::SnapshotRequest;
 use std::thread::{self, JoinHandle};
 
 fn is_linux_trusted(item: &Item, config: &Config) -> bool {
@@ -17,6 +17,7 @@ fn execute_workflow_request(
     cache_root: PathBuf,
     limits: ResourceLimits,
     allow_network_prep: bool,
+    allow_unsandboxed: bool,
     selected_jobs: Option<Vec<String>>,
     browser: crate::workflow::browser::BrowserProfileConfig,
     artifacts_dir: Option<PathBuf>,
@@ -82,6 +83,7 @@ fn execute_workflow_request(
     }
     let options = ExecOptions {
         allow_network_prep,
+        allow_unsandboxed,
         limits,
         cache_root,
         selected_jobs,
@@ -188,6 +190,7 @@ fn run_trusted_linux_tarball(
         root().join("workflow-cache"),
         limits,
         false,
+        false,
         None,
         crate::workflow::browser::BrowserProfileConfig::default(),
         None,
@@ -251,6 +254,7 @@ fn execute_item_with_runner(
             cache_root,
             limits,
             snapshot.allow_network_prep,
+            snapshot.allow_unsandboxed,
             snapshot.selected_jobs.clone(),
             snapshot.browser.clone().unwrap_or_default(),
             artifacts_dir,
@@ -559,6 +563,7 @@ mod tests {
             workflow_path: DEFAULT_WORKFLOW_PATH.into(),
             cache_dir: None,
             allow_network_prep: false,
+            allow_unsandboxed: false,
             limits: None,
             selected_jobs: None,
             browser: None,
@@ -667,6 +672,7 @@ mod tests {
                 &sha,
                 cache.path().to_path_buf(),
                 ResourceLimits::workflow_default(),
+                false,
                 false,
                 None,
                 Default::default(),
