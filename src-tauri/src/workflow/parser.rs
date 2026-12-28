@@ -1,7 +1,7 @@
 use super::{
-    actions, sha256_hex, ConcurrencySpec, Diagnostic, DiagnosticCode, HostOs, JobPlan, RunDefaults,
-    RunSpec, RunnerSpec, Severity, StepKind, StepPlan, ToolSetupSpec, TriggerFilters, TriggerSpec,
-    WorkflowPlan, WorkflowSource, WORKFLOW_SCHEMA_VERSION,
+    actions, matrix, sha256_hex, ConcurrencySpec, Diagnostic, DiagnosticCode, HostOs, JobPlan,
+    MatrixStrategy, RunDefaults, RunSpec, RunnerSpec, Severity, StepKind, StepPlan, ToolSetupSpec,
+    TriggerFilters, TriggerSpec, WorkflowPlan, WorkflowSource, WORKFLOW_SCHEMA_VERSION,
 };
 use std::collections::BTreeMap;
 use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
@@ -204,6 +204,10 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
         },
     }
 
+    let (expanded_jobs, matrix_diagnostics) = matrix::expand_matrix_jobs(jobs);
+    jobs = expanded_jobs;
+    diagnostics.extend(matrix_diagnostics);
+
     validate_job_needs(&jobs, &mut diagnostics);
 
     let has_workflow_error = diagnostics
@@ -212,9 +216,12 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
     let launchable = !diagnostics.iter().any(|d| d.severity == Severity::Error);
 
     for job in &mut jobs {
-        let has_job_error = diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error && d.job_id.as_deref() == Some(&job.id));
+        let has_job_error = diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && (d.job_id.as_deref() == Some(&job.id)
+                    || (job.template_job_id.is_some()
+                        && d.job_id.as_deref() == job.template_job_id.as_deref()))
+        });
         job.launchable = !has_workflow_error && !has_job_error;
     }
 
@@ -451,7 +458,21 @@ fn check_expression(
     step_index: Option<usize>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    check_expression_ctx(value, path, job_id, step_index, false, diagnostics);
+}
+
+fn check_expression_ctx(
+    value: &str,
+    path: &str,
+    job_id: Option<&str>,
+    step_index: Option<usize>,
+    allow_matrix_expr: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if value.contains("${{") {
+        if allow_matrix_expr && matrix::has_only_allowed_matrix_expressions(value) {
+            return;
+        }
         push_error(
             diagnostics,
             DiagnosticCode::UnsupportedExpression,
@@ -470,6 +491,17 @@ fn parse_string_list(
     step_index: Option<usize>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<String> {
+    parse_string_list_ctx(node, path, job_id, step_index, false, diagnostics)
+}
+
+fn parse_string_list_ctx(
+    node: &Yaml,
+    path: &str,
+    job_id: Option<&str>,
+    step_index: Option<usize>,
+    allow_matrix_expr: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<String> {
     match node {
         Yaml::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
@@ -477,7 +509,14 @@ fn parse_string_list(
                 let item_path = format!("{path}[{idx}]");
                 match scalar_to_string(item) {
                     Some(s) => {
-                        check_expression(&s, &item_path, job_id, step_index, diagnostics);
+                        check_expression_ctx(
+                            &s,
+                            &item_path,
+                            job_id,
+                            step_index,
+                            allow_matrix_expr,
+                            diagnostics,
+                        );
                         out.push(s);
                     }
                     None => push_error(
@@ -494,7 +533,7 @@ fn parse_string_list(
         }
         other => match scalar_to_string(other) {
             Some(s) => {
-                check_expression(&s, path, job_id, step_index, diagnostics);
+                check_expression_ctx(&s, path, job_id, step_index, allow_matrix_expr, diagnostics);
                 vec![s]
             }
             None => {
@@ -931,6 +970,18 @@ fn parse_env_map(
     out: &mut BTreeMap<String, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    parse_env_map_ctx(node, path, job_id, step_index, false, out, diagnostics);
+}
+
+fn parse_env_map_ctx(
+    node: &Yaml,
+    path: &str,
+    job_id: Option<&str>,
+    step_index: Option<usize>,
+    allow_matrix_expr: bool,
+    out: &mut BTreeMap<String, String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let Some(map) = node.as_hash() else {
         if matches!(node, Yaml::Null) {
             return;
@@ -959,10 +1010,24 @@ fn parse_env_map(
             continue;
         };
         let env_path = format!("{path}.{key}");
-        check_expression(&key, &env_path, job_id, step_index, diagnostics);
+        check_expression_ctx(
+            &key,
+            &env_path,
+            job_id,
+            step_index,
+            allow_matrix_expr,
+            diagnostics,
+        );
         match scalar_to_string(v) {
             Some(val) => {
-                check_expression(&val, &env_path, job_id, step_index, diagnostics);
+                check_expression_ctx(
+                    &val,
+                    &env_path,
+                    job_id,
+                    step_index,
+                    allow_matrix_expr,
+                    diagnostics,
+                );
                 out.insert(key, val);
             }
             None if matches!(v, Yaml::Null) => {
@@ -1049,7 +1114,12 @@ fn parse_defaults(
                 "shell" => match scalar_to_string(rv) {
                     Some(s) => {
                         check_expression(&s, &field_path, job_id, None, diagnostics);
-                        if s == "bash" || s == "sh" {
+                        let allowed = if job_id.is_some() {
+                            s == "bash" || s == "sh" || s == "pwsh"
+                        } else {
+                            s == "bash" || s == "sh"
+                        };
+                        if allowed {
                             out.shell = Some(s);
                         } else {
                             push_error(
@@ -1059,7 +1129,7 @@ fn parse_defaults(
                                 job_id,
                                 None,
                                 &format!(
-                                    "Unsupported shell '{s}'; only 'bash' and 'sh' are supported."
+                                    "Unsupported shell '{s}'; only 'bash' and 'sh' are supported at workflow level ('pwsh' is allowed on Windows jobs)."
                                 ),
                             );
                         }
@@ -1123,6 +1193,7 @@ fn parse_job(
     let mut env = workflow_env.clone();
     let mut defaults = workflow_defaults.clone();
     let mut timeout_minutes = None;
+    let mut strategy: Option<MatrixStrategy> = None;
     let mut checkout = None;
     let mut tool_setups = Vec::new();
     let mut steps = Vec::new();
@@ -1147,12 +1218,17 @@ fn parse_job(
             env,
             defaults,
             timeout_minutes,
+            strategy,
+            matrix_values: BTreeMap::new(),
+            template_job_id: None,
             checkout,
             tool_setups,
             steps,
             launchable: false,
         };
     };
+
+    let allow_matrix_expr = map.contains_key(&Yaml::String("strategy".into()));
 
     for (k, v) in map {
         let Some(key) = scalar_key_to_string(k) else {
@@ -1170,7 +1246,14 @@ fn parse_job(
         match key.as_str() {
             "name" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), None, diagnostics);
+                    check_expression_ctx(
+                        &s,
+                        &field_path,
+                        Some(job_id),
+                        None,
+                        allow_matrix_expr,
+                        diagnostics,
+                    );
                     name = Some(s);
                 }
                 None => push_error(
@@ -1184,22 +1267,24 @@ fn parse_job(
             },
             "runs-on" => {
                 has_runs_on = true;
-                runner = parse_runs_on(v, &field_path, job_id, diagnostics);
+                runner = parse_runs_on(v, &field_path, job_id, allow_matrix_expr, diagnostics);
             }
             "needs" => {
                 needs = parse_string_list(v, &field_path, Some(job_id), None, diagnostics);
             }
             "if" => match scalar_to_string(v) {
                 Some(s) => {
-                    if let Err(err) = super::expr::parse_condition_expr(&s) {
-                        push_error(
-                            diagnostics,
-                            DiagnosticCode::UnsupportedExpression,
-                            &field_path,
-                            Some(job_id),
-                            None,
-                            &err,
-                        );
+                    if !(allow_matrix_expr && s.contains("matrix.")) {
+                        if let Err(err) = super::expr::parse_condition_expr(&s) {
+                            push_error(
+                                diagnostics,
+                                DiagnosticCode::UnsupportedExpression,
+                                &field_path,
+                                Some(job_id),
+                                None,
+                                &err,
+                            );
+                        }
                     }
                     condition = Some(s);
                 }
@@ -1218,7 +1303,15 @@ fn parse_job(
                 permissions = job_perms;
             }
             "env" => {
-                parse_env_map(v, &field_path, Some(job_id), None, &mut env, diagnostics);
+                parse_env_map_ctx(
+                    v,
+                    &field_path,
+                    Some(job_id),
+                    None,
+                    allow_matrix_expr,
+                    &mut env,
+                    diagnostics,
+                );
             }
             "defaults" => {
                 parse_defaults(v, &field_path, Some(job_id), &mut defaults, diagnostics);
@@ -1227,11 +1320,14 @@ fn parse_job(
                 timeout_minutes =
                     parse_positive_u32(v, &field_path, Some(job_id), None, diagnostics);
             }
+            "strategy" => {
+                strategy = parse_strategy(v, &field_path, job_id, diagnostics);
+            }
             "steps" => {
                 steps_node = Some(v);
             }
-            "strategy" | "services" | "container" | "concurrency" | "environment" | "outputs"
-            | "uses" | "secrets" => {
+            "services" | "container" | "concurrency" | "environment" | "outputs" | "uses"
+            | "secrets" => {
                 push_error(
                     diagnostics,
                     DiagnosticCode::UnsupportedFeature,
@@ -1299,7 +1395,16 @@ fn parse_job(
                     );
                 }
                 for (index, step_yaml) in step_list.iter().enumerate() {
-                    let step = parse_step(job_id, index, step_yaml, &env, &defaults, diagnostics);
+                    let step = parse_step(
+                        job_id,
+                        index,
+                        step_yaml,
+                        &env,
+                        &defaults,
+                        runner.host_os,
+                        allow_matrix_expr,
+                        diagnostics,
+                    );
                     match &step.kind {
                         StepKind::Checkout(spec) => {
                             if checkout.is_none() {
@@ -1312,12 +1417,31 @@ fn parse_job(
                         StepKind::SetupNode(spec) => {
                             tool_setups.push(ToolSetupSpec::Node(spec.clone()));
                         }
+                        StepKind::SetupRust(spec) => {
+                            tool_setups.push(ToolSetupSpec::Rust(spec.clone()));
+                        }
                         _ => {}
                     }
                     steps.push(step);
                 }
             }
         },
+    }
+
+    // Validate job-level defaults.run.shell compatibility for non-matrix jobs when explicitly set on the job.
+    if !allow_matrix_expr && defaults.shell != workflow_defaults.shell {
+        if let Some(ref shell) = defaults.shell {
+            if !matrix::is_shell_supported_on(shell, runner.host_os) {
+                push_error(
+                    diagnostics,
+                    DiagnosticCode::InvalidValue,
+                    &format!("{job_path}.defaults.run.shell"),
+                    Some(job_id),
+                    None,
+                    &matrix::unsupported_shell_message(shell, runner.host_os),
+                );
+            }
+        }
     }
 
     JobPlan {
@@ -1330,6 +1454,9 @@ fn parse_job(
         env,
         defaults,
         timeout_minutes,
+        strategy,
+        matrix_values: BTreeMap::new(),
+        template_job_id: None,
         checkout,
         tool_setups,
         steps,
@@ -1337,13 +1464,228 @@ fn parse_job(
     }
 }
 
-fn parse_runs_on(
+fn parse_strategy(
     node: &Yaml,
     path: &str,
     job_id: &str,
     diagnostics: &mut Vec<Diagnostic>,
+) -> Option<MatrixStrategy> {
+    let Some(map) = node.as_hash() else {
+        push_error(
+            diagnostics,
+            DiagnosticCode::InvalidStructure,
+            path,
+            Some(job_id),
+            None,
+            "Job 'strategy' must be a mapping.",
+        );
+        return None;
+    };
+
+    let mut strategy = MatrixStrategy::default();
+    let mut has_matrix = false;
+
+    for (k, v) in map {
+        let Some(key) = scalar_key_to_string(k) else {
+            push_error(
+                diagnostics,
+                DiagnosticCode::InvalidStructure,
+                path,
+                Some(job_id),
+                None,
+                "Job 'strategy' keys must be strings.",
+            );
+            continue;
+        };
+        let field_path = format!("{path}.{key}");
+        match key.as_str() {
+            "fail-fast" => match v {
+                Yaml::Boolean(b) => strategy.fail_fast = *b,
+                Yaml::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "true" => strategy.fail_fast = true,
+                    "false" => strategy.fail_fast = false,
+                    _ => push_error(
+                        diagnostics,
+                        DiagnosticCode::InvalidValue,
+                        &field_path,
+                        Some(job_id),
+                        None,
+                        "strategy.fail-fast must be a boolean.",
+                    ),
+                },
+                _ => push_error(
+                    diagnostics,
+                    DiagnosticCode::InvalidValue,
+                    &field_path,
+                    Some(job_id),
+                    None,
+                    "strategy.fail-fast must be a boolean.",
+                ),
+            },
+            "max-parallel" => {
+                strategy.max_parallel =
+                    parse_positive_u32(v, &field_path, Some(job_id), None, diagnostics);
+            }
+            "matrix" => {
+                has_matrix = true;
+                parse_matrix(v, &field_path, job_id, &mut strategy, diagnostics);
+            }
+            other => {
+                push_error(
+                    diagnostics,
+                    DiagnosticCode::UnsupportedFeature,
+                    &field_path,
+                    Some(job_id),
+                    None,
+                    &format!("Unsupported strategy key '{other}'."),
+                );
+            }
+        }
+    }
+
+    if !has_matrix {
+        push_error(
+            diagnostics,
+            DiagnosticCode::MissingRequiredField,
+            &format!("{path}.matrix"),
+            Some(job_id),
+            None,
+            "Job 'strategy' requires a 'matrix' mapping.",
+        );
+        return None;
+    }
+
+    Some(strategy)
+}
+
+fn parse_matrix(
+    node: &Yaml,
+    path: &str,
+    job_id: &str,
+    strategy: &mut MatrixStrategy,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(map) = node.as_hash() else {
+        push_error(
+            diagnostics,
+            DiagnosticCode::InvalidStructure,
+            path,
+            Some(job_id),
+            None,
+            "strategy.matrix must be a mapping.",
+        );
+        return;
+    };
+
+    for (k, v) in map {
+        let Some(key) = scalar_key_to_string(k) else {
+            push_error(
+                diagnostics,
+                DiagnosticCode::InvalidStructure,
+                path,
+                Some(job_id),
+                None,
+                "strategy.matrix keys must be strings.",
+            );
+            continue;
+        };
+        let field_path = format!("{path}.{key}");
+        match key.as_str() {
+            "include" => {
+                strategy.include = parse_matrix_entry_list(v, &field_path, job_id, diagnostics);
+            }
+            "exclude" => {
+                strategy.exclude = parse_matrix_entry_list(v, &field_path, job_id, diagnostics);
+            }
+            axis => {
+                let values = parse_string_list(v, &field_path, Some(job_id), None, diagnostics);
+                strategy.axes.insert(axis.to_string(), values);
+            }
+        }
+    }
+}
+
+fn parse_matrix_entry_list(
+    node: &Yaml,
+    path: &str,
+    job_id: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<BTreeMap<String, String>> {
+    let Some(items) = node.as_vec() else {
+        push_error(
+            diagnostics,
+            DiagnosticCode::InvalidStructure,
+            path,
+            Some(job_id),
+            None,
+            "Matrix 'include'/'exclude' must be a list of mappings.",
+        );
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{idx}]");
+        let Some(map) = item.as_hash() else {
+            push_error(
+                diagnostics,
+                DiagnosticCode::InvalidStructure,
+                &item_path,
+                Some(job_id),
+                None,
+                "Matrix 'include'/'exclude' entries must be mappings.",
+            );
+            continue;
+        };
+        let mut entry = BTreeMap::new();
+        for (ek, ev) in map {
+            let Some(k) = scalar_key_to_string(ek) else {
+                push_error(
+                    diagnostics,
+                    DiagnosticCode::InvalidStructure,
+                    &item_path,
+                    Some(job_id),
+                    None,
+                    "Matrix entry keys must be strings.",
+                );
+                continue;
+            };
+            match scalar_to_string(ev) {
+                Some(val) => {
+                    entry.insert(k, val);
+                }
+                None => {
+                    push_error(
+                        diagnostics,
+                        DiagnosticCode::InvalidValue,
+                        &format!("{item_path}.{k}"),
+                        Some(job_id),
+                        None,
+                        "Matrix entry values must be scalars.",
+                    );
+                }
+            }
+        }
+        out.push(entry);
+    }
+    out
+}
+
+fn parse_runs_on(
+    node: &Yaml,
+    path: &str,
+    job_id: &str,
+    allow_matrix_expr: bool,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> RunnerSpec {
-    let labels = parse_string_list(node, path, Some(job_id), None, diagnostics);
+    let labels = parse_string_list_ctx(
+        node,
+        path,
+        Some(job_id),
+        None,
+        allow_matrix_expr,
+        diagnostics,
+    );
     if labels.is_empty() {
         push_error(
             diagnostics,
@@ -1361,35 +1703,16 @@ fn parse_runs_on(
 
     let mut host_os = HostOs::Unsupported;
     for label in &labels {
-        let lower = label.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "ubuntu-latest" | "ubuntu-24.04" | "ubuntu-22.04" | "linux"
-        ) {
-            host_os = HostOs::Linux;
-        } else if lower.starts_with("windows") {
-            host_os = HostOs::Windows;
-            push_error(
-                diagnostics,
-                DiagnosticCode::UnsupportedRunner,
-                path,
-                Some(job_id),
-                None,
-                &format!("Runner '{label}' is not supported on Linux-only ISS-15 runner."),
-            );
-            break;
-        } else if lower.starts_with("macos") {
-            host_os = HostOs::Macos;
-            push_error(
-                diagnostics,
-                DiagnosticCode::UnsupportedRunner,
-                path,
-                Some(job_id),
-                None,
-                &format!("Runner '{label}' is not supported on Linux-only ISS-15 runner."),
-            );
-            break;
-        } else {
+        if allow_matrix_expr
+            && label.contains("${{")
+            && matrix::has_only_allowed_matrix_expressions(label)
+        {
+            // Deferred to matrix::expand_matrix_jobs for substitution & re-resolution.
+            host_os = HostOs::Unsupported;
+            continue;
+        }
+        let resolved = matrix::resolve_host_os(label);
+        if resolved == HostOs::Unsupported {
             host_os = HostOs::Unsupported;
             push_error(
                 diagnostics,
@@ -1401,6 +1724,7 @@ fn parse_runs_on(
             );
             break;
         }
+        host_os = resolved;
     }
 
     RunnerSpec { labels, host_os }
@@ -1412,6 +1736,8 @@ fn parse_step(
     node: &Yaml,
     job_env: &BTreeMap<String, String>,
     job_defaults: &RunDefaults,
+    host_os: HostOs,
+    allow_matrix_expr: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> StepPlan {
     let step_path = format!("jobs.{job_id}.steps[{index}]");
@@ -1482,7 +1808,14 @@ fn parse_step(
             },
             "name" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), Some(index), diagnostics);
+                    check_expression_ctx(
+                        &s,
+                        &field_path,
+                        Some(job_id),
+                        Some(index),
+                        allow_matrix_expr,
+                        diagnostics,
+                    );
                     name = Some(s);
                 }
                 None => push_error(
@@ -1496,15 +1829,17 @@ fn parse_step(
             },
             "if" => match scalar_to_string(v) {
                 Some(s) => {
-                    if let Err(err) = super::expr::parse_condition_expr(&s) {
-                        push_error(
-                            diagnostics,
-                            DiagnosticCode::UnsupportedExpression,
-                            &field_path,
-                            Some(job_id),
-                            Some(index),
-                            &err,
-                        );
+                    if !(allow_matrix_expr && s.contains("matrix.")) {
+                        if let Err(err) = super::expr::parse_condition_expr(&s) {
+                            push_error(
+                                diagnostics,
+                                DiagnosticCode::UnsupportedExpression,
+                                &field_path,
+                                Some(job_id),
+                                Some(index),
+                                &err,
+                            );
+                        }
                     }
                     condition = Some(s);
                 }
@@ -1570,11 +1905,12 @@ fn parse_step(
                     parse_positive_u32(v, &field_path, Some(job_id), Some(index), diagnostics);
             }
             "env" => {
-                parse_env_map(
+                parse_env_map_ctx(
                     v,
                     &field_path,
                     Some(job_id),
                     Some(index),
+                    allow_matrix_expr,
                     &mut env,
                     diagnostics,
                 );
@@ -1594,11 +1930,26 @@ fn parse_step(
                 ),
             },
             "with" => {
-                parse_with_map(v, &field_path, job_id, index, &mut with, diagnostics);
+                parse_with_map(
+                    v,
+                    &field_path,
+                    job_id,
+                    index,
+                    allow_matrix_expr,
+                    &mut with,
+                    diagnostics,
+                );
             }
             "run" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), Some(index), diagnostics);
+                    check_expression_ctx(
+                        &s,
+                        &field_path,
+                        Some(job_id),
+                        Some(index),
+                        allow_matrix_expr,
+                        diagnostics,
+                    );
                     run_cmd = Some(s);
                 }
                 None => push_error(
@@ -1612,7 +1963,14 @@ fn parse_step(
             },
             "shell" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), Some(index), diagnostics);
+                    check_expression_ctx(
+                        &s,
+                        &field_path,
+                        Some(job_id),
+                        Some(index),
+                        allow_matrix_expr,
+                        diagnostics,
+                    );
                     explicit_shell = Some(s);
                 }
                 None => push_error(
@@ -1626,7 +1984,14 @@ fn parse_step(
             },
             "working-directory" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), Some(index), diagnostics);
+                    check_expression_ctx(
+                        &s,
+                        &field_path,
+                        Some(job_id),
+                        Some(index),
+                        allow_matrix_expr,
+                        diagnostics,
+                    );
                     explicit_wd = Some(s);
                 }
                 None => push_error(
@@ -1691,14 +2056,14 @@ fn parse_step(
                 .or_else(|| job_defaults.shell.clone())
                 .unwrap_or_else(|| "bash".to_string());
             if let Some(ref s) = explicit_shell {
-                if s != "bash" && s != "sh" {
+                if !allow_matrix_expr && !matrix::is_shell_supported_on(s, host_os) {
                     push_error(
                         diagnostics,
                         DiagnosticCode::InvalidValue,
                         &format!("{step_path}.shell"),
                         Some(job_id),
                         Some(index),
-                        &format!("Unsupported shell '{s}'; only 'bash' and 'sh' are supported."),
+                        &matrix::unsupported_shell_message(s, host_os),
                     );
                 }
             }
@@ -1777,6 +2142,7 @@ fn parse_with_map(
     path: &str,
     job_id: &str,
     step_index: usize,
+    allow_matrix_expr: bool,
     out: &mut BTreeMap<String, String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -1808,20 +2174,22 @@ fn parse_with_map(
             continue;
         };
         let input_path = format!("{path}.{key}");
-        check_expression(
+        check_expression_ctx(
             &key,
             &input_path,
             Some(job_id),
             Some(step_index),
+            allow_matrix_expr,
             diagnostics,
         );
         match scalar_to_string(v) {
             Some(val) => {
-                check_expression(
+                check_expression_ctx(
                     &val,
                     &input_path,
                     Some(job_id),
                     Some(step_index),
+                    allow_matrix_expr,
                     diagnostics,
                 );
                 out.insert(key, val);
@@ -2249,15 +2617,12 @@ permissions:
   contents: write
 jobs:
   bad:
-    runs-on: windows-latest
+    runs-on: self-hosted
     services:
       db:
         image: postgres
-    strategy:
-      matrix:
-        os: [linux]
     steps:
-      - uses: actions/upload-artifact@v4
+      - uses: actions/cache@v4
       - uses: ./local-action
       - uses: actions/checkout@v4
         with:
@@ -2296,6 +2661,43 @@ jobs:
                 "missing {expected:?} in {codes:?}"
             );
         }
+    }
+
+    #[test]
+    fn allows_windows_and_macos_runners_and_pwsh_only_on_windows() {
+        let yaml = r#"
+on: push
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - run: Write-Host "ok"
+        shell: pwsh
+  mac:
+    runs-on: macos-14
+    steps:
+      - run: echo ok
+"#;
+        let plan = parse_workflow_yaml(inline(), yaml);
+        assert!(plan.launchable, "diags: {:?}", plan.diagnostics);
+        assert_eq!(plan.jobs[0].runner.host_os, HostOs::Windows);
+        assert_eq!(plan.jobs[1].runner.host_os, HostOs::Macos);
+
+        let bad_linux_pwsh = r#"
+on: push
+jobs:
+  lin:
+    runs-on: ubuntu-22.04
+    steps:
+      - run: Write-Host "nope"
+        shell: pwsh
+"#;
+        let bad = parse_workflow_yaml(inline(), bad_linux_pwsh);
+        assert!(!bad.launchable);
+        assert!(bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue && d.message.contains("pwsh")));
     }
 
     #[test]

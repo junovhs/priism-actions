@@ -1,6 +1,6 @@
 use super::{
-    ActionRef, CheckoutSpec, Diagnostic, DiagnosticCode, SetupNodeSpec, SetupPythonSpec, Severity,
-    StepKind,
+    ActionRef, CheckoutSpec, Diagnostic, DiagnosticCode, DownloadArtifactSpec, MissingFilePolicy,
+    SetupNodeSpec, SetupPythonSpec, SetupRustSpec, Severity, StepKind, UploadArtifactSpec,
 };
 use std::collections::BTreeMap;
 
@@ -87,6 +87,15 @@ pub fn plan_uses_step(
         }
         "actions/setup-node" => {
             plan_setup_node(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        "dtolnay/rust-toolchain" => {
+            plan_setup_rust(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        "actions/upload-artifact" => {
+            plan_upload_artifact(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        "actions/download-artifact" => {
+            plan_download_artifact(action_ref, with, step_path, job_id, step_index, diagnostics)
         }
         _ => {
             diagnostics.push(Diagnostic {
@@ -401,6 +410,379 @@ fn plan_setup_node(
     })
 }
 
+fn plan_setup_rust(
+    action: ActionRef,
+    with: &BTreeMap<String, String>,
+    step_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StepKind {
+    let mut toolchain: Option<String> = None;
+    let mut targets = Vec::new();
+    let mut components = Vec::new();
+
+    for (key, value) in with {
+        let input_path = format!("{step_path}.with.{key}");
+        match key.as_str() {
+            "toolchain" => {
+                let v = value.trim();
+                if v.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "toolchain for dtolnay/rust-toolchain cannot be empty."
+                            .to_string(),
+                    });
+                } else {
+                    toolchain = Some(v.to_string());
+                }
+            }
+            "targets" => {
+                targets = split_csv_or_multiline(value);
+            }
+            "components" => {
+                components = split_csv_or_multiline(value);
+            }
+            other => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!("Unsupported input '{other}' for dtolnay/rust-toolchain."),
+                });
+            }
+        }
+    }
+
+    let toolchain = match toolchain {
+        Some(t) => t,
+        None => {
+            let from_ref = action.reference.trim();
+            if from_ref.is_empty() {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::MissingRequiredField,
+                    path: format!("{step_path}.with.toolchain"),
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: "dtolnay/rust-toolchain requires a toolchain ref or 'with.toolchain'."
+                        .to_string(),
+                });
+                String::new()
+            } else {
+                from_ref.to_string()
+            }
+        }
+    };
+
+    StepKind::SetupRust(SetupRustSpec {
+        action,
+        toolchain,
+        targets,
+        components,
+    })
+}
+
+fn plan_upload_artifact(
+    action: ActionRef,
+    with: &BTreeMap<String, String>,
+    step_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StepKind {
+    let mut name: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut if_no_files_found = MissingFilePolicy::Warn;
+    let mut retention_days: Option<u32> = None;
+
+    for (key, value) in with {
+        let input_path = format!("{step_path}.with.{key}");
+        match key.as_str() {
+            "name" => {
+                let v = value.trim();
+                if v.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "name for actions/upload-artifact cannot be empty.".to_string(),
+                    });
+                } else if !is_safe_artifact_name_or_expr(v) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: format!(
+                            "Invalid artifact name '{v}' for actions/upload-artifact."
+                        ),
+                    });
+                } else {
+                    name = Some(v.to_string());
+                }
+            }
+            "path" => {
+                if validate_artifact_paths(
+                    value,
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "actions/upload-artifact",
+                    diagnostics,
+                ) {
+                    paths = value
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+            }
+            "if-no-files-found" => match value.trim().to_ascii_lowercase().as_str() {
+                "warn" => if_no_files_found = MissingFilePolicy::Warn,
+                "error" => if_no_files_found = MissingFilePolicy::Error,
+                "ignore" => if_no_files_found = MissingFilePolicy::Ignore,
+                _ => diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidValue,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Invalid if-no-files-found '{value}' for actions/upload-artifact; expected warn, error, or ignore."
+                    ),
+                }),
+            },
+            "retention-days" => match value.trim().parse::<u32>() {
+                Ok(days) if (1..=400).contains(&days) => retention_days = Some(days),
+                _ => diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidValue,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Invalid retention-days '{value}' for actions/upload-artifact; expected 1..=400."
+                    ),
+                }),
+            },
+            other => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!("Unsupported input '{other}' for actions/upload-artifact."),
+                });
+            }
+        }
+    }
+
+    let name = match name {
+        Some(n) => n,
+        None => {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::MissingRequiredField,
+                path: format!("{step_path}.with.name"),
+                job_id: Some(job_id.to_string()),
+                step_index: Some(step_index),
+                message: "actions/upload-artifact requires 'with.name'.".to_string(),
+            });
+            String::new()
+        }
+    };
+
+    if paths.is_empty() && !with.contains_key("path") {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: DiagnosticCode::MissingRequiredField,
+            path: format!("{step_path}.with.path"),
+            job_id: Some(job_id.to_string()),
+            step_index: Some(step_index),
+            message: "actions/upload-artifact requires 'with.path'.".to_string(),
+        });
+    }
+
+    StepKind::UploadArtifact(UploadArtifactSpec {
+        action,
+        name,
+        paths,
+        if_no_files_found,
+        retention_days,
+    })
+}
+
+fn plan_download_artifact(
+    action: ActionRef,
+    with: &BTreeMap<String, String>,
+    step_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StepKind {
+    let mut name: Option<String> = None;
+    let mut path: Option<String> = None;
+    let mut merge_multiple = false;
+
+    for (key, value) in with {
+        let input_path = format!("{step_path}.with.{key}");
+        match key.as_str() {
+            "name" => {
+                let v = value.trim();
+                if v.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "name for actions/download-artifact cannot be empty.".to_string(),
+                    });
+                } else if !is_safe_artifact_name_or_expr(v) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: format!(
+                            "Invalid artifact name '{v}' for actions/download-artifact."
+                        ),
+                    });
+                } else {
+                    name = Some(v.to_string());
+                }
+            }
+            "path" => {
+                if validate_artifact_paths(
+                    value,
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "actions/download-artifact",
+                    diagnostics,
+                ) {
+                    path = Some(value.trim().to_string());
+                }
+            }
+            "merge-multiple" => match parse_bool_strict(value) {
+                Some(flag) => merge_multiple = flag,
+                None => diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidValue,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Invalid merge-multiple '{value}' for actions/download-artifact; expected true or false."
+                    ),
+                }),
+            },
+            other => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!("Unsupported input '{other}' for actions/download-artifact."),
+                });
+            }
+        }
+    }
+
+    let name = match name {
+        Some(n) => n,
+        None => {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::MissingRequiredField,
+                path: format!("{step_path}.with.name"),
+                job_id: Some(job_id.to_string()),
+                step_index: Some(step_index),
+                message: "actions/download-artifact requires 'with.name'.".to_string(),
+            });
+            String::new()
+        }
+    };
+
+    StepKind::DownloadArtifact(DownloadArtifactSpec {
+        action,
+        name,
+        path,
+        merge_multiple,
+    })
+}
+
+fn split_csv_or_multiline(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_safe_artifact_name_or_expr(raw: &str) -> bool {
+    if raw.contains('\0') || raw.contains('\\') || raw.contains('/') || raw == "." || raw == ".." {
+        return false;
+    }
+    true
+}
+
+fn validate_artifact_paths(
+    value: &str,
+    input_path: &str,
+    job_id: &str,
+    step_index: usize,
+    action_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    if value.trim().is_empty() {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: DiagnosticCode::InvalidValue,
+            path: input_path.to_string(),
+            job_id: Some(job_id.to_string()),
+            step_index: Some(step_index),
+            message: format!("path for {action_name} cannot be empty."),
+        });
+        return false;
+    }
+
+    for line in value.lines() {
+        let entry = line.trim();
+        if entry.is_empty()
+            || entry.contains('\0')
+            || entry.contains('\\')
+            || entry.starts_with('/')
+            || entry.split('/').any(|seg| seg == "..")
+        {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::InvalidValue,
+                path: input_path.to_string(),
+                job_id: Some(job_id.to_string()),
+                step_index: Some(step_index),
+                message: format!("Invalid or escaping path entry '{entry}' for {action_name}."),
+            });
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_cache_dependency_path(
     value: &str,
     input_path: &str,
@@ -596,6 +978,127 @@ mod tests {
                 }
                 other => panic!("expected SetupNode, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn parses_rust_toolchain_from_ref_and_with_inputs() {
+        let mut diags = Vec::new();
+        let kind = plan_uses_step(
+            "dtolnay/rust-toolchain@stable",
+            &test_with(&[
+                ("targets", "x86_64-pc-windows-msvc, aarch64-apple-darwin"),
+                ("components", "rustfmt\nclippy"),
+            ]),
+            "jobs.build.steps[0]",
+            "build",
+            0,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        match kind {
+            StepKind::SetupRust(spec) => {
+                assert_eq!(spec.toolchain, "stable");
+                assert_eq!(
+                    spec.targets,
+                    vec!["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+                );
+                assert_eq!(spec.components, vec!["rustfmt", "clippy"]);
+            }
+            other => panic!("expected SetupRust, got {other:?}"),
+        }
+
+        let mut diags2 = Vec::new();
+        let kind2 = plan_uses_step(
+            "dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9",
+            &test_with(&[("toolchain", "1.90.0")]),
+            "jobs.build.steps[0]",
+            "build",
+            0,
+            &mut diags2,
+        );
+        assert!(diags2.is_empty(), "diags: {diags2:?}");
+        match kind2 {
+            StepKind::SetupRust(spec) => {
+                assert_eq!(spec.toolchain, "1.90.0");
+                assert!(spec.action.pinned_sha);
+            }
+            other => panic!("expected SetupRust, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_upload_and_download_artifact_actions() {
+        let mut diags = Vec::new();
+        let up = plan_uses_step(
+            "actions/upload-artifact@v4",
+            &test_with(&[
+                ("name", "release-bin"),
+                ("path", "target/release/app\ndist/checksums.txt"),
+                ("if-no-files-found", "error"),
+                ("retention-days", "14"),
+            ]),
+            "jobs.build.steps[2]",
+            "build",
+            2,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        match up {
+            StepKind::UploadArtifact(spec) => {
+                assert_eq!(spec.name, "release-bin");
+                assert_eq!(spec.paths, vec!["target/release/app", "dist/checksums.txt"]);
+                assert_eq!(spec.if_no_files_found, MissingFilePolicy::Error);
+                assert_eq!(spec.retention_days, Some(14));
+            }
+            other => panic!("expected UploadArtifact, got {other:?}"),
+        }
+
+        let mut bad_diags = Vec::new();
+        plan_uses_step(
+            "actions/upload-artifact@v4",
+            &test_with(&[("name", "bad"), ("path", "../etc/passwd")]),
+            "jobs.build.steps[2]",
+            "build",
+            2,
+            &mut bad_diags,
+        );
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue));
+
+        let mut bad_abs = Vec::new();
+        plan_uses_step(
+            "actions/upload-artifact@v4",
+            &test_with(&[("name", "bad/name"), ("path", "dist\\out")]),
+            "jobs.build.steps[2]",
+            "build",
+            2,
+            &mut bad_abs,
+        );
+        assert!(bad_abs.len() >= 2, "diags: {bad_abs:?}");
+
+        let mut dl_diags = Vec::new();
+        let dl = plan_uses_step(
+            "actions/download-artifact@v4",
+            &test_with(&[
+                ("name", "release-bin"),
+                ("path", "artifacts"),
+                ("merge-multiple", "true"),
+            ]),
+            "jobs.pkg.steps[0]",
+            "pkg",
+            0,
+            &mut dl_diags,
+        );
+        assert!(dl_diags.is_empty(), "diags: {dl_diags:?}");
+        match dl {
+            StepKind::DownloadArtifact(spec) => {
+                assert_eq!(spec.name, "release-bin");
+                assert_eq!(spec.path.as_deref(), Some("artifacts"));
+                assert!(spec.merge_multiple);
+            }
+            other => panic!("expected DownloadArtifact, got {other:?}"),
         }
     }
 }

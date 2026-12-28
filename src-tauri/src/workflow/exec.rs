@@ -135,6 +135,9 @@ pub fn step_kind_label(kind: &StepKind) -> &'static str {
         StepKind::Checkout(_) => "checkout",
         StepKind::SetupPython(_) => "setup_python",
         StepKind::SetupNode(_) => "setup_node",
+        StepKind::SetupRust(_) => "setup_rust",
+        StepKind::UploadArtifact(_) => "upload_artifact",
+        StepKind::DownloadArtifact(_) => "download_artifact",
         StepKind::Run(_) => "run",
         StepKind::UnsupportedAction { .. } => "unsupported_action",
     }
@@ -145,6 +148,9 @@ pub fn step_command_value(kind: &StepKind) -> Option<String> {
         StepKind::Checkout(s) => Some(s.action.raw.clone()),
         StepKind::SetupPython(s) => Some(s.action.raw.clone()),
         StepKind::SetupNode(s) => Some(s.action.raw.clone()),
+        StepKind::SetupRust(s) => Some(s.action.raw.clone()),
+        StepKind::UploadArtifact(s) => Some(s.action.raw.clone()),
+        StepKind::DownloadArtifact(s) => Some(s.action.raw.clone()),
         StepKind::Run(s) => Some(s.command.clone()),
         StepKind::UnsupportedAction { uses, .. } => Some(uses.clone()),
     }
@@ -173,6 +179,9 @@ pub fn canonical_step_label(step: &StepPlan) -> String {
         StepKind::Checkout(c) => format!("Run {}", c.action.raw),
         StepKind::SetupPython(p) => format!("Run {}", p.action.raw),
         StepKind::SetupNode(n) => format!("Run {}", n.action.raw),
+        StepKind::SetupRust(r) => format!("Run {}", r.action.raw),
+        StepKind::UploadArtifact(u) => format!("Run {}", u.action.raw),
+        StepKind::DownloadArtifact(d) => format!("Run {}", d.action.raw),
         StepKind::UnsupportedAction { uses, .. } => format!("Run {uses}"),
     }
 }

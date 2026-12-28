@@ -217,6 +217,15 @@ impl JobSession for LinuxJobSession {
             },
             StepKind::SetupPython(_) => self.run_setup_python(remaining_timeout_secs),
             StepKind::SetupNode(_) => self.run_setup_node(),
+            StepKind::SetupRust(_) => {
+                runner_error("dtolnay/rust-toolchain execution is wired in ISS-21 Task 2.")
+            }
+            StepKind::UploadArtifact(_) => {
+                runner_error("actions/upload-artifact execution is wired in ISS-21 Task 2.")
+            }
+            StepKind::DownloadArtifact(_) => {
+                runner_error("actions/download-artifact execution is wired in ISS-21 Task 2.")
+            }
             StepKind::Run(run_spec) => {
                 self.run_shell_step(job, step, run_spec, remaining_timeout_secs)
             }

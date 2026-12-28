@@ -269,6 +269,16 @@ fn format_tool_setup(setup: &ToolSetupSpec) -> String {
             spec.cache.as_deref(),
             spec.cache_dependency_path.as_deref(),
         ),
+        ToolSetupSpec::Rust(spec) => {
+            let mut extras = vec![spec.action.raw.clone()];
+            if !spec.targets.is_empty() {
+                extras.push(format!("targets={}", spec.targets.join(",")));
+            }
+            if !spec.components.is_empty() {
+                extras.push(format!("components={}", spec.components.join(",")));
+            }
+            format!("rust {} ({})", spec.toolchain, extras.join(", "))
+        }
     }
 }
 
@@ -341,6 +351,38 @@ fn write_step(out: &mut String, step: &StepPlan) {
                     spec.cache.as_deref(),
                     spec.cache_dependency_path.as_deref(),
                 )
+            );
+        }
+        StepKind::SetupRust(spec) => {
+            let mut extras = vec![spec.action.raw.clone()];
+            if !spec.targets.is_empty() {
+                extras.push(format!("targets={}", spec.targets.join(",")));
+            }
+            if !spec.components.is_empty() {
+                extras.push(format!("components={}", spec.components.join(",")));
+            }
+            let _ = writeln!(
+                out,
+                "        setup-rust: rust {} ({})",
+                spec.toolchain,
+                extras.join(", ")
+            );
+        }
+        StepKind::UploadArtifact(spec) => {
+            let _ = writeln!(
+                out,
+                "        upload-artifact: {} (paths={}, {})",
+                spec.name,
+                spec.paths.join(", "),
+                spec.action.raw
+            );
+        }
+        StepKind::DownloadArtifact(spec) => {
+            let dest = spec.path.as_deref().unwrap_or(".");
+            let _ = writeln!(
+                out,
+                "        download-artifact: {} (path={dest}, {})",
+                spec.name, spec.action.raw
             );
         }
         StepKind::Run(spec) => {
@@ -482,7 +524,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/upload-artifact@v4
+      - uses: actions/cache@v4
 "#;
         let plan = plan_workflow_yaml(
             WorkflowSource::File {
@@ -495,6 +537,6 @@ jobs:
         assert!(text.contains("Status: rejected (not launchable)"));
         assert!(text.contains("[ERROR] unsupported_action"));
         assert!(text.contains("job=test step=0"));
-        assert!(text.contains("unsupported-action: actions/upload-artifact@v4"));
+        assert!(text.contains("unsupported-action: actions/cache@v4"));
     }
 }
