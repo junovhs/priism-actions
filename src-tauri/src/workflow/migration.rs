@@ -99,7 +99,6 @@ impl RoutingTable {
     }
 
     /// Returns the active `MovedJobEntry` for `(workflow_path, job_id)`, if routed locally.
-    #[allow(dead_code)]
     pub fn active_moved_job(&self, workflow_path: &str, job_id: &str) -> Option<&MovedJobEntry> {
         self.switches.iter().rev().find_map(|record| {
             if record.state == SwitchState::Active && record.workflow_path == workflow_path {
@@ -140,7 +139,6 @@ pub struct MigrationPlan {
 /// Generates a surgical, read-only migration plan for moving `selected_jobs` to Priism local.
 ///
 /// Re-parses the patched YAML to verify syntax validity before returning.
-#[allow(dead_code)]
 pub fn preview_migration(
     workflow_path: &str,
     yaml: &str,
@@ -253,7 +251,6 @@ pub fn preview_migration(
 /// 5. Atomically write `plan.patched_yaml` to `workflow_path`.
 /// 6. Atomically write updated `RoutingTable` to `<state_dir>/routing.json`.
 ///    If step 6 fails, automatically restore exact `original_yaml` bytes so zero partial state remains.
-#[allow(dead_code)]
 pub fn apply_migration_switch(
     workflow_path: &Path,
     state_dir: &Path,
@@ -369,7 +366,6 @@ fn apply_migration_switch_with_saver(
 /// Rolls back an active switch, restoring exact byte-for-byte `original_yaml`
 /// and atomically marking the switch `SwitchState::RolledBack` with
 /// `active_backend = JobBackend::GitHubHosted`.
-#[allow(dead_code)]
 pub fn rollback_migration_switch(
     workflow_path: &Path,
     state_dir: &Path,
@@ -429,7 +425,6 @@ pub fn rollback_migration_switch(
 }
 
 /// Loads `<state_dir>/routing.json`, returning an empty table if the file does not exist yet.
-#[allow(dead_code)]
 pub fn load_routing_table(state_dir: &Path) -> Result<RoutingTable, String> {
     let path = state_dir.join(ROUTING_TABLE_FILE);
     match fs::read(&path) {
@@ -469,7 +464,6 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Formats a `MigrationPlan` as human-readable text for CLI output.
-#[allow(dead_code)]
 pub fn format_migration_plan_text(plan: &MigrationPlan) -> String {
     let mut out = String::new();
     out.push_str(&format!("Workflow: {}\n", plan.workflow_path));

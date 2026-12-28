@@ -2292,6 +2292,706 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
     }
 }
 
+fn workflow_migrate_usage() -> &'static str {
+    "Usage:\n  \
+     priism-actions --workflow-migrate preview --workflow-file <PATH> --jobs <ID1,ID2> [--required-check <NAME> ...] [--json]\n  \
+     priism-actions --workflow-migrate apply --workflow-file <PATH> --jobs <ID1,ID2> --approve <PREVIEW_DIGEST> [--allow-warnings] [--required-check <NAME> ...] [--state-dir <DIR>] [--json]\n  \
+     priism-actions --workflow-migrate rollback --workflow-file <PATH> --switch-id <ID> --approve [--state-dir <DIR>] [--json]\n  \
+     priism-actions --workflow-migrate simulate --workflow-file <PATH> --events <EVENTS_JSON> [--runner-status online|offline] [--state-dir <DIR>] [--json]"
+}
+
+fn split_jobs_csv(raw: &str) -> Result<Vec<String>> {
+    let jobs: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if jobs.is_empty() {
+        return Err(format!(
+            "Invalid --jobs value '{raw}': provide at least one job id.\n{}",
+            workflow_migrate_usage()
+        ));
+    }
+    Ok(jobs)
+}
+
+fn run_workflow_migrate_cli(args: &[String]) -> i32 {
+    let Some(subcmd) = args.first().map(String::as_str) else {
+        eprintln!(
+            "Missing subcommand for --workflow-migrate.\n{}",
+            workflow_migrate_usage()
+        );
+        return 1;
+    };
+    let rest = &args[1..];
+    match subcmd {
+        "preview" => run_workflow_migrate_preview(rest),
+        "apply" => run_workflow_migrate_apply(rest),
+        "rollback" => run_workflow_migrate_rollback(rest),
+        "simulate" => run_workflow_migrate_simulate(rest),
+        other => {
+            eprintln!(
+                "Unknown --workflow-migrate subcommand '{other}'.\n{}",
+                workflow_migrate_usage()
+            );
+            1
+        }
+    }
+}
+
+fn run_workflow_migrate_preview(args: &[String]) -> i32 {
+    let mut workflow_file: Option<std::path::PathBuf> = None;
+    let mut jobs: Option<Vec<String>> = None;
+    let mut required_checks: Vec<String> = Vec::new();
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workflow-file" => {
+                if workflow_file.is_some() {
+                    eprintln!("Duplicate --workflow-file flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <PATH> after --workflow-file.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                workflow_file = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--jobs" => {
+                if jobs.is_some() {
+                    eprintln!("Duplicate --jobs flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <ID1,ID2> after --jobs.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                match split_jobs_csv(val) {
+                    Ok(list) => jobs = Some(list),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "--required-check" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <NAME> after --required-check.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                required_checks.push(val.clone());
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    eprintln!("Duplicate --json flag.");
+                    return 1;
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!(
+                    "Unknown argument '{other}' for --workflow-migrate preview.\n{}",
+                    workflow_migrate_usage()
+                );
+                return 1;
+            }
+        }
+    }
+
+    let Some(workflow_file) = workflow_file else {
+        eprintln!(
+            "Missing --workflow-file <PATH>.\n{}",
+            workflow_migrate_usage()
+        );
+        return 1;
+    };
+    let Some(jobs) = jobs else {
+        eprintln!("Missing --jobs <ID1,ID2>.\n{}", workflow_migrate_usage());
+        return 1;
+    };
+
+    let yaml = match std::fs::read_to_string(&workflow_file) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!(
+                "Failed to read workflow file '{}': {e}",
+                workflow_file.display()
+            );
+            return 1;
+        }
+    };
+
+    let wf_str = workflow_file.to_string_lossy().to_string();
+    let plan = match workflow::migration::preview_migration(&wf_str, &yaml, &jobs, &required_checks)
+    {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if json {
+        match serde_json::to_string_pretty(&plan) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(e) => {
+                eprintln!("Failed to serialize migration plan: {e}");
+                return 1;
+            }
+        }
+    } else {
+        print!("{}", workflow::migration::format_migration_plan_text(&plan));
+    }
+
+    if plan.safe_to_apply {
+        0
+    } else {
+        2
+    }
+}
+
+fn run_workflow_migrate_apply(args: &[String]) -> i32 {
+    let mut workflow_file: Option<std::path::PathBuf> = None;
+    let mut jobs: Option<Vec<String>> = None;
+    let mut approve_digest: Option<String> = None;
+    let mut allow_warnings = false;
+    let mut required_checks: Vec<String> = Vec::new();
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workflow-file" => {
+                if workflow_file.is_some() {
+                    eprintln!("Duplicate --workflow-file flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <PATH> after --workflow-file.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                workflow_file = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--jobs" => {
+                if jobs.is_some() {
+                    eprintln!("Duplicate --jobs flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <ID1,ID2> after --jobs.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                match split_jobs_csv(val) {
+                    Ok(list) => jobs = Some(list),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 1;
+                    }
+                }
+                i += 2;
+            }
+            "--approve" => {
+                if approve_digest.is_some() {
+                    eprintln!("Duplicate --approve flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <PREVIEW_DIGEST> after --approve.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 2;
+                };
+                approve_digest = Some(val.clone());
+                i += 2;
+            }
+            "--allow-warnings" => {
+                allow_warnings = true;
+                i += 1;
+            }
+            "--required-check" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <NAME> after --required-check.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                required_checks.push(val.clone());
+                i += 2;
+            }
+            "--state-dir" => {
+                if state_dir.is_some() {
+                    eprintln!("Duplicate --state-dir flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <DIR> after --state-dir.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                state_dir = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    eprintln!("Duplicate --json flag.");
+                    return 1;
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!(
+                    "Unknown argument '{other}' for --workflow-migrate apply.\n{}",
+                    workflow_migrate_usage()
+                );
+                return 1;
+            }
+        }
+    }
+
+    let Some(workflow_file) = workflow_file else {
+        eprintln!(
+            "Missing --workflow-file <PATH>.\n{}",
+            workflow_migrate_usage()
+        );
+        return 1;
+    };
+    let Some(jobs) = jobs else {
+        eprintln!("Missing --jobs <ID1,ID2>.\n{}", workflow_migrate_usage());
+        return 1;
+    };
+    let Some(approve_digest) = approve_digest.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("Refusing migration apply without --approve <PREVIEW_DIGEST>.");
+        return 2;
+    };
+
+    let yaml = match std::fs::read_to_string(&workflow_file) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!(
+                "Failed to read workflow file '{}': {e}",
+                workflow_file.display()
+            );
+            return 1;
+        }
+    };
+
+    let wf_str = workflow_file.to_string_lossy().to_string();
+    let plan = match workflow::migration::preview_migration(&wf_str, &yaml, &jobs, &required_checks)
+    {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let state_dir = state_dir.unwrap_or_else(runner::root);
+    let record = match workflow::migration::apply_migration_switch(
+        &workflow_file,
+        &state_dir,
+        &plan,
+        &approve_digest,
+        allow_warnings,
+        runner::now(),
+    ) {
+        Ok(record) => record,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    if json {
+        match serde_json::to_string_pretty(&record) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(e) => {
+                eprintln!("Failed to serialize switch record: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!(
+            "Switch applied: {} (state: {:?})\nWorkflow: {}\nMoved jobs: {}",
+            record.switch_id,
+            record.state,
+            record.workflow_path,
+            record
+                .moved_jobs
+                .iter()
+                .map(|j| j.job_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    0
+}
+
+fn run_workflow_migrate_rollback(args: &[String]) -> i32 {
+    let mut workflow_file: Option<std::path::PathBuf> = None;
+    let mut switch_id: Option<String> = None;
+    let mut approve = false;
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workflow-file" => {
+                if workflow_file.is_some() {
+                    eprintln!("Duplicate --workflow-file flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <PATH> after --workflow-file.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                workflow_file = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--switch-id" => {
+                if switch_id.is_some() {
+                    eprintln!("Duplicate --switch-id flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <ID> after --switch-id.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                switch_id = Some(val.clone());
+                i += 2;
+            }
+            "--approve" => {
+                approve = true;
+                i += 1;
+            }
+            "--state-dir" => {
+                if state_dir.is_some() {
+                    eprintln!("Duplicate --state-dir flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <DIR> after --state-dir.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                state_dir = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    eprintln!("Duplicate --json flag.");
+                    return 1;
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!(
+                    "Unknown argument '{other}' for --workflow-migrate rollback.\n{}",
+                    workflow_migrate_usage()
+                );
+                return 1;
+            }
+        }
+    }
+
+    let Some(workflow_file) = workflow_file else {
+        eprintln!(
+            "Missing --workflow-file <PATH>.\n{}",
+            workflow_migrate_usage()
+        );
+        return 1;
+    };
+    let Some(switch_id) = switch_id.filter(|s| !s.trim().is_empty()) else {
+        eprintln!("Missing --switch-id <ID>.\n{}", workflow_migrate_usage());
+        return 1;
+    };
+    if !approve {
+        eprintln!("Refusing migration rollback without --approve.");
+        return 2;
+    }
+
+    let state_dir = state_dir.unwrap_or_else(runner::root);
+    let record = match workflow::migration::rollback_migration_switch(
+        &workflow_file,
+        &state_dir,
+        &switch_id,
+        runner::now(),
+    ) {
+        Ok(record) => record,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    if json {
+        match serde_json::to_string_pretty(&record) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(e) => {
+                eprintln!("Failed to serialize rollback record: {e}");
+                return 1;
+            }
+        }
+    } else {
+        println!(
+            "Rollback complete: {} (state: {:?})\nWorkflow: {}",
+            record.switch_id, record.state, record.workflow_path
+        );
+    }
+
+    0
+}
+
+fn run_workflow_migrate_simulate(args: &[String]) -> i32 {
+    let mut workflow_file: Option<std::path::PathBuf> = None;
+    let mut events_path: Option<std::path::PathBuf> = None;
+    let mut availability = workflow::routing_sim::RunnerAvailability::Online;
+    let mut seen_status = false;
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workflow-file" => {
+                if workflow_file.is_some() {
+                    eprintln!("Duplicate --workflow-file flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <PATH> after --workflow-file.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                workflow_file = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--events" => {
+                if events_path.is_some() {
+                    eprintln!("Duplicate --events flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <EVENTS_JSON> after --events.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                events_path = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--runner-status" => {
+                if seen_status {
+                    eprintln!("Duplicate --runner-status flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing online|offline after --runner-status.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                availability = match val.as_str() {
+                    "online" => workflow::routing_sim::RunnerAvailability::Online,
+                    "offline" => workflow::routing_sim::RunnerAvailability::Offline {
+                        reason: "simulated offline runner".to_string(),
+                    },
+                    other => {
+                        eprintln!(
+                            "Invalid --runner-status '{other}' (expected 'online' or 'offline').\n{}",
+                            workflow_migrate_usage()
+                        );
+                        return 1;
+                    }
+                };
+                seen_status = true;
+                i += 2;
+            }
+            "--state-dir" => {
+                if state_dir.is_some() {
+                    eprintln!("Duplicate --state-dir flag.");
+                    return 1;
+                }
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "Missing <DIR> after --state-dir.\n{}",
+                        workflow_migrate_usage()
+                    );
+                    return 1;
+                };
+                state_dir = Some(std::path::PathBuf::from(val));
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    eprintln!("Duplicate --json flag.");
+                    return 1;
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!(
+                    "Unknown argument '{other}' for --workflow-migrate simulate.\n{}",
+                    workflow_migrate_usage()
+                );
+                return 1;
+            }
+        }
+    }
+
+    let Some(workflow_file) = workflow_file else {
+        eprintln!(
+            "Missing --workflow-file <PATH>.\n{}",
+            workflow_migrate_usage()
+        );
+        return 1;
+    };
+    let Some(events_path) = events_path else {
+        eprintln!(
+            "Missing --events <EVENTS_JSON>.\n{}",
+            workflow_migrate_usage()
+        );
+        return 1;
+    };
+
+    let yaml = match std::fs::read_to_string(&workflow_file) {
+        Ok(content) => content,
+        Err(e) => {
+            eprintln!(
+                "Failed to read workflow file '{}': {e}",
+                workflow_file.display()
+            );
+            return 1;
+        }
+    };
+
+    let events_bytes = match std::fs::read(&events_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!(
+                "Failed to read events file '{}': {e}",
+                events_path.display()
+            );
+            return 1;
+        }
+    };
+    let events: Vec<workflow::events::WorkflowEvent> = match serde_json::from_slice(&events_bytes) {
+        Ok(events) => events,
+        Err(e) => {
+            eprintln!(
+                "Failed to parse events file '{}': {e}",
+                events_path.display()
+            );
+            return 1;
+        }
+    };
+
+    let routing_table = if let Some(dir) = state_dir.as_deref() {
+        match workflow::migration::load_routing_table(dir) {
+            Ok(table) => table,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else {
+        workflow::migration::RoutingTable::default()
+    };
+
+    let wf_str = workflow_file.to_string_lossy().to_string();
+    let mut seen_in_memory = std::collections::BTreeSet::new();
+    let report = match workflow::routing_sim::simulate_routing_with_dedup(
+        &wf_str,
+        &yaml,
+        &routing_table,
+        &events,
+        availability,
+        |event| {
+            if let Some(dir) = state_dir.as_deref() {
+                let ts = if event.triggered_at > 0 {
+                    event.triggered_at
+                } else {
+                    runner::now()
+                };
+                runner::record_delivery_in_board(dir, &event.delivery_id, ts)
+            } else {
+                Ok(seen_in_memory.insert(event.delivery_id.clone()))
+            }
+        },
+    ) {
+        Ok(report) => report,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if json {
+        match workflow::routing_sim::format_routing_sim_json(&report) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else {
+        print!(
+            "{}",
+            workflow::routing_sim::format_routing_sim_text(&report)
+        );
+    }
+
+    if report.invariants_ok {
+        0
+    } else {
+        2
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--workflow-plan") {
@@ -2308,6 +3008,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--workflow-replay") {
         std::process::exit(run_workflow_replay_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--workflow-migrate") {
+        std::process::exit(run_workflow_migrate_cli(&args[1..]));
     }
     if let Some(r) = runner::cli(&args) {
         if let Err(e) = r {

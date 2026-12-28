@@ -11,6 +11,7 @@ pub mod migration;
 pub mod parity;
 pub mod parser;
 pub mod render;
+pub mod routing_sim;
 pub mod snapshot;
 pub mod toolchain;
 
