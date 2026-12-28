@@ -1,4 +1,5 @@
 mod github;
+mod isolation;
 mod runner;
 #[cfg(any(test, not(target_os = "linux")))]
 mod source;
