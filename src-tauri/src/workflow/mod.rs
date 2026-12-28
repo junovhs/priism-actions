@@ -7,6 +7,7 @@ pub mod exec;
 pub mod expr;
 pub mod limits;
 pub mod matrix;
+pub mod migration;
 pub mod parity;
 pub mod parser;
 pub mod render;
