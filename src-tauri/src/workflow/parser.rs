@@ -210,6 +210,8 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
         },
     }
 
+    validate_job_needs(&jobs, &mut diagnostics);
+
     let has_workflow_error = diagnostics
         .iter()
         .any(|d| d.severity == Severity::Error && d.job_id.is_none());
@@ -275,22 +277,36 @@ fn push_error(
     });
 }
 
-fn push_warning(
-    diagnostics: &mut Vec<Diagnostic>,
-    code: DiagnosticCode,
-    path: &str,
-    job_id: Option<&str>,
-    step_index: Option<usize>,
-    message: &str,
-) {
-    diagnostics.push(Diagnostic {
-        severity: Severity::Warning,
-        code,
-        path: path.to_string(),
-        job_id: job_id.map(str::to_string),
-        step_index,
-        message: message.to_string(),
-    });
+fn validate_job_needs(jobs: &[JobPlan], diagnostics: &mut Vec<Diagnostic>) {
+    let known: std::collections::BTreeSet<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+    let mut has_unknown = false;
+    for job in jobs {
+        for dep in &job.needs {
+            if !known.contains(dep.as_str()) {
+                has_unknown = true;
+                push_error(
+                    diagnostics,
+                    DiagnosticCode::InvalidValue,
+                    &format!("jobs.{}.needs", job.id),
+                    Some(&job.id),
+                    None,
+                    &format!("Job '{}' depends on unknown job '{dep}'.", job.id),
+                );
+            }
+        }
+    }
+    if !has_unknown {
+        if let Err(err) = super::events::topo_sort_jobs(jobs) {
+            push_error(
+                diagnostics,
+                DiagnosticCode::InvalidStructure,
+                "jobs",
+                None,
+                None,
+                &err,
+            );
+        }
+    }
 }
 
 fn scalar_key_to_string(y: &Yaml) -> Option<String> {
@@ -519,14 +535,6 @@ fn parse_single_trigger(
                     "workflow_dispatch trigger config must be null or a mapping.",
                 );
             }
-            push_warning(
-                diagnostics,
-                DiagnosticCode::DeferredTrigger,
-                &path,
-                None,
-                None,
-                "Trigger 'workflow_dispatch' is parsed but deferred until a later milestone.",
-            );
             triggers.push(TriggerSpec::WorkflowDispatch { inputs });
         }
         "schedule" => {
@@ -539,7 +547,19 @@ fn parse_single_trigger(
                             Some(h) => {
                                 if let Some(c) = h.get(&Yaml::String("cron".into())) {
                                     match scalar_to_string(c) {
-                                        Some(s) => crons.push(s),
+                                        Some(s) => {
+                                            if let Err(err) = super::events::validate_cron(&s) {
+                                                push_error(
+                                                    diagnostics,
+                                                    DiagnosticCode::InvalidValue,
+                                                    &format!("{item_path}.cron"),
+                                                    None,
+                                                    None,
+                                                    &err,
+                                                );
+                                            }
+                                            crons.push(s);
+                                        }
                                         None => push_error(
                                             diagnostics,
                                             DiagnosticCode::InvalidValue,
@@ -580,14 +600,6 @@ fn parse_single_trigger(
                     "Trigger 'schedule' must be a list of mappings with 'cron'.",
                 ),
             }
-            push_warning(
-                diagnostics,
-                DiagnosticCode::DeferredTrigger,
-                &path,
-                None,
-                None,
-                "Trigger 'schedule' is parsed but deferred until a later milestone.",
-            );
             triggers.push(TriggerSpec::Schedule { crons });
         }
         other => {
@@ -674,6 +686,37 @@ fn parse_trigger_filters(
                 );
             }
         }
+    }
+
+    if !filters.branches.is_empty() && !filters.branches_ignore.is_empty() {
+        push_error(
+            diagnostics,
+            DiagnosticCode::InvalidStructure,
+            path,
+            None,
+            None,
+            "Trigger cannot specify both 'branches' and 'branches-ignore'.",
+        );
+    }
+    if !filters.tags.is_empty() && !filters.tags_ignore.is_empty() {
+        push_error(
+            diagnostics,
+            DiagnosticCode::InvalidStructure,
+            path,
+            None,
+            None,
+            "Trigger cannot specify both 'tags' and 'tags-ignore'.",
+        );
+    }
+    if !filters.paths.is_empty() && !filters.paths_ignore.is_empty() {
+        push_error(
+            diagnostics,
+            DiagnosticCode::InvalidStructure,
+            path,
+            None,
+            None,
+            "Trigger cannot specify both 'paths' and 'paths-ignore'.",
+        );
     }
 
     filters
@@ -1024,29 +1067,20 @@ fn parse_job(
             }
             "needs" => {
                 needs = parse_string_list(v, &field_path, Some(job_id), None, diagnostics);
-                if !needs.is_empty() {
-                    push_error(
-                        diagnostics,
-                        DiagnosticCode::UnsupportedFeature,
-                        &field_path,
-                        Some(job_id),
-                        None,
-                        "Job 'needs' dependencies are not supported yet.",
-                    );
-                }
             }
             "if" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), None, diagnostics);
+                    if let Err(err) = super::expr::parse_condition_expr(&s) {
+                        push_error(
+                            diagnostics,
+                            DiagnosticCode::UnsupportedExpression,
+                            &field_path,
+                            Some(job_id),
+                            None,
+                            &err,
+                        );
+                    }
                     condition = Some(s);
-                    push_error(
-                        diagnostics,
-                        DiagnosticCode::UnsupportedFeature,
-                        &field_path,
-                        Some(job_id),
-                        None,
-                        "Job 'if' conditions are not supported yet.",
-                    );
                 }
                 None => push_error(
                     diagnostics,
@@ -1341,16 +1375,17 @@ fn parse_step(
             },
             "if" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression(&s, &field_path, Some(job_id), Some(index), diagnostics);
+                    if let Err(err) = super::expr::parse_condition_expr(&s) {
+                        push_error(
+                            diagnostics,
+                            DiagnosticCode::UnsupportedExpression,
+                            &field_path,
+                            Some(job_id),
+                            Some(index),
+                            &err,
+                        );
+                    }
                     condition = Some(s);
-                    push_error(
-                        diagnostics,
-                        DiagnosticCode::UnsupportedFeature,
-                        &field_path,
-                        Some(job_id),
-                        Some(index),
-                        "Step 'if' conditions are not supported yet.",
-                    );
                 }
                 None => push_error(
                     diagnostics,
@@ -1830,7 +1865,7 @@ jobs:
     }
 
     #[test]
-    fn parses_on_string_and_list_forms_and_deferred_triggers() {
+    fn parses_on_string_and_list_forms_with_supported_dispatch_and_schedule() {
         let s_plan = parse_workflow_yaml(
             inline(),
             "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n",
@@ -1852,12 +1887,170 @@ jobs:
       - run: true
 "#,
         );
-        assert!(l_plan.launchable);
+        assert!(l_plan.launchable, "{:?}", l_plan.diagnostics);
         assert_eq!(l_plan.triggers.len(), 3);
-        assert!(l_plan
+        assert!(
+            !l_plan
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::DeferredTrigger),
+            "DeferredTrigger must be lifted for workflow_dispatch"
+        );
+
+        let sched_plan = parse_workflow_yaml(
+            inline(),
+            r#"
+on:
+  schedule:
+    - cron: "15 3 * * 1-5"
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+"#,
+        );
+        assert!(sched_plan.launchable, "{:?}", sched_plan.diagnostics);
+        assert!(sched_plan.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn validates_cron_mutual_exclusion_needs_and_if_conditions() {
+        let bad_cron = parse_workflow_yaml(
+            inline(),
+            r#"
+on:
+  schedule:
+    - cron: "99 3 * * *"
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+"#,
+        );
+        assert!(!bad_cron.launchable);
+        assert!(bad_cron
             .diagnostics
             .iter()
-            .any(|d| d.severity == Severity::Warning && d.code == DiagnosticCode::DeferredTrigger));
+            .any(|d| d.code == DiagnosticCode::InvalidValue));
+
+        let mutex = parse_workflow_yaml(
+            inline(),
+            r#"
+on:
+  push:
+    branches: ["main"]
+    branches-ignore: ["dev"]
+    tags: ["v*"]
+    tags-ignore: ["v0*"]
+    paths: ["src/**"]
+    paths-ignore: ["docs/**"]
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: true
+"#,
+        );
+        assert!(!mutex.launchable);
+        let struct_errs = mutex
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::InvalidStructure)
+            .count();
+        assert_eq!(struct_errs, 3, "diagnostics: {:?}", mutex.diagnostics);
+
+        let unknown_need = parse_workflow_yaml(
+            inline(),
+            r#"
+on: push
+jobs:
+  b:
+    runs-on: ubuntu-latest
+    needs: [missing]
+    steps:
+      - run: true
+"#,
+        );
+        assert!(!unknown_need.launchable);
+        assert!(unknown_need
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue && d.job_id.as_deref() == Some("b")));
+
+        let cycle = parse_workflow_yaml(
+            inline(),
+            r#"
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    needs: [b]
+    steps:
+      - run: true
+  b:
+    runs-on: ubuntu-latest
+    needs: [a]
+    steps:
+      - run: true
+"#,
+        );
+        assert!(!cycle.launchable);
+        assert!(cycle
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidStructure));
+
+        let valid_if = parse_workflow_yaml(
+            inline(),
+            r#"
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - run: echo build
+      - if: failure()
+        run: echo cleanup
+  report:
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: ${{ always() && needs.build.result != 'skipped' }}
+    steps:
+      - run: echo report
+"#,
+        );
+        assert!(valid_if.launchable, "{:?}", valid_if.diagnostics);
+        assert!(valid_if.diagnostics.is_empty());
+
+        let bad_if = parse_workflow_yaml(
+            inline(),
+            r#"
+on: push
+permissions:
+  contents: write
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.TOKEN != '' }}
+    steps:
+      - if: vars.FOO == 'bar'
+        run: echo bad
+"#,
+        );
+        assert!(!bad_if.launchable);
+        assert!(bad_if
+            .diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::UnsupportedPermission));
+        let expr_errs = bad_if
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UnsupportedExpression)
+            .count();
+        assert_eq!(expr_errs, 2, "diagnostics: {:?}", bad_if.diagnostics);
     }
 
     #[test]
