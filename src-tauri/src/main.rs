@@ -1566,6 +1566,568 @@ fn run_workflow_compare_cli(args: &[String]) -> i32 {
     }
 }
 
+fn workflow_replay_usage() -> &'static str {
+    "Usage: priism-actions --workflow-replay (--git <REPO> <REV> [--workflow <PATH>] | --file <YAML>) --events <EVENTS_JSON> [--state-dir <DIR>] [--execute] [--approve] [--allow-network] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
+}
+
+struct WorkflowReplayArgs {
+    request: workflow::snapshot::SnapshotRequest,
+    scope: String,
+    events_path: std::path::PathBuf,
+    state_dir: Option<std::path::PathBuf>,
+    execute: bool,
+    approve: bool,
+    allow_network: bool,
+    cache_dir: Option<std::path::PathBuf>,
+    limits: workflow::limits::ResourceLimits,
+    json: bool,
+}
+
+fn parse_workflow_replay_args(args: &[String]) -> Result<WorkflowReplayArgs> {
+    let mut source: Option<WorkflowCliSource> = None;
+    let mut workflow_path: Option<String> = None;
+    let mut events_path: Option<std::path::PathBuf> = None;
+    let mut state_dir: Option<std::path::PathBuf> = None;
+    let mut execute = false;
+    let mut approve = false;
+    let mut allow_network = false;
+    let mut cache_dir: Option<std::path::PathBuf> = None;
+    let mut limits = workflow::limits::ResourceLimits::workflow_default();
+    let mut seen_cpu = false;
+    let mut seen_mem = false;
+    let mut seen_timeout = false;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--git" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let repo = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <REPO> after --git.\n{}", workflow_replay_usage())
+                })?;
+                let rev = args.get(i + 2).ok_or_else(|| {
+                    format!(
+                        "Missing <REV> after --git <REPO>.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                source = Some(WorkflowCliSource::Git {
+                    repo: repo.clone(),
+                    rev: rev.clone(),
+                });
+                i += 3;
+            }
+            "--file" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let file = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <YAML> after --file.\n{}", workflow_replay_usage())
+                })?;
+                source = Some(WorkflowCliSource::File { file: file.clone() });
+                i += 2;
+            }
+            "--workflow" => {
+                if workflow_path.is_some() {
+                    return Err(format!(
+                        "Duplicate --workflow flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <PATH> after --workflow.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                workflow_path = Some(path.clone());
+                i += 2;
+            }
+            "--events" => {
+                if events_path.is_some() {
+                    return Err(format!(
+                        "Duplicate --events flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <EVENTS_JSON> after --events.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                events_path = Some(std::path::PathBuf::from(path));
+                i += 2;
+            }
+            "--state-dir" => {
+                if state_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --state-dir flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <DIR> after --state-dir.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                state_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--execute" => {
+                if execute {
+                    return Err(format!(
+                        "Duplicate --execute flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                execute = true;
+                i += 1;
+            }
+            "--approve" => {
+                if approve {
+                    return Err(format!(
+                        "Duplicate --approve flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                approve = true;
+                i += 1;
+            }
+            "--allow-network" => {
+                if allow_network {
+                    return Err(format!(
+                        "Duplicate --allow-network flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                allow_network = true;
+                i += 1;
+            }
+            "--cache-dir" => {
+                if cache_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --cache-dir flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <DIR> after --cache-dir.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                cache_dir = Some(std::path::PathBuf::from(dir));
+                i += 2;
+            }
+            "--cpu" => {
+                if seen_cpu {
+                    return Err(format!(
+                        "Duplicate --cpu flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <N> after --cpu.\n{}", workflow_replay_usage())
+                })?;
+                limits.cpu_cores = raw.parse::<u32>().map_err(|_| {
+                    format!("Invalid --cpu value '{raw}'.\n{}", workflow_replay_usage())
+                })?;
+                seen_cpu = true;
+                i += 2;
+            }
+            "--memory-mib" => {
+                if seen_mem {
+                    return Err(format!(
+                        "Duplicate --memory-mib flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <M> after --memory-mib.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                limits.memory_mib = raw.parse::<u32>().map_err(|_| {
+                    format!(
+                        "Invalid --memory-mib value '{raw}'.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                seen_mem = true;
+                i += 2;
+            }
+            "--timeout-secs" => {
+                if seen_timeout {
+                    return Err(format!(
+                        "Duplicate --timeout-secs flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <S> after --timeout-secs.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                limits.timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    format!(
+                        "Invalid --timeout-secs value '{raw}'.\n{}",
+                        workflow_replay_usage()
+                    )
+                })?;
+                seen_timeout = true;
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    return Err(format!(
+                        "Duplicate --json flag.\n{}",
+                        workflow_replay_usage()
+                    ));
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}' for --workflow-replay.\n{}",
+                    workflow_replay_usage()
+                ));
+            }
+        }
+    }
+
+    if execute {
+        limits.validate()?;
+    }
+
+    let source = source.ok_or_else(|| {
+        format!(
+            "Missing workflow source flag (--git or --file).\n{}",
+            workflow_replay_usage()
+        )
+    })?;
+    let events_path = events_path.ok_or_else(|| {
+        format!(
+            "Missing --events <EVENTS_JSON> flag.\n{}",
+            workflow_replay_usage()
+        )
+    })?;
+
+    let (request, scope) = match source {
+        WorkflowCliSource::Git { repo, rev } => {
+            let scope = repo.clone();
+            let req = workflow::snapshot::SnapshotRequest::GitCommit {
+                repo_path: repo,
+                revision: rev,
+                workflow_path: workflow_path
+                    .unwrap_or_else(|| workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned()),
+            };
+            (req, scope)
+        }
+        WorkflowCliSource::File { file } => {
+            if workflow_path.is_some() {
+                return Err(format!(
+                    "--workflow cannot be combined with --file.\n{}",
+                    workflow_replay_usage()
+                ));
+            }
+            let scope = file.clone();
+            let req = workflow::snapshot::SnapshotRequest::File { path: file };
+            (req, scope)
+        }
+        WorkflowCliSource::Archive { .. } => {
+            return Err(format!(
+                "--archive is not supported for --workflow-replay.\n{}",
+                workflow_replay_usage()
+            ));
+        }
+    };
+
+    Ok(WorkflowReplayArgs {
+        request,
+        scope,
+        events_path,
+        state_dir,
+        execute,
+        approve,
+        allow_network,
+        cache_dir,
+        limits,
+        json,
+    })
+}
+
+fn workflow_source_path(source: &workflow::WorkflowSource) -> String {
+    match source {
+        workflow::WorkflowSource::GitSnapshot { workflow_path, .. }
+        | workflow::WorkflowSource::Archive { workflow_path, .. }
+        | workflow::WorkflowSource::Inline { workflow_path } => workflow_path.clone(),
+        workflow::WorkflowSource::File { path } => path.clone(),
+    }
+}
+
+fn format_replay_report_text(report: &workflow::events::EventReplayReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    match &report.workflow_name {
+        Some(name) => {
+            let _ = writeln!(out, "Workflow: {name} ({})", report.workflow_path);
+        }
+        None => {
+            let _ = writeln!(out, "Workflow: {}", report.workflow_path);
+        }
+    }
+    let _ = writeln!(out, "Events: {}", report.entries.len());
+    for entry in &report.entries {
+        let decision = match entry.decision {
+            workflow::events::EventReplayDecision::Triggered => "triggered",
+            workflow::events::EventReplayDecision::SkippedFilter => "skipped_filter",
+            workflow::events::EventReplayDecision::Duplicate => "duplicate",
+        };
+        let event_label = match entry.event {
+            workflow::events::EventKind::Push => "push",
+            workflow::events::EventKind::PullRequest => "pull_request",
+            workflow::events::EventKind::Schedule => "schedule",
+            workflow::events::EventKind::WorkflowDispatch => "workflow_dispatch",
+        };
+        let _ = writeln!(
+            out,
+            "Event {} [{event_label}] ref={} sha={}: {decision} ({})",
+            entry.delivery_id, entry.ref_name, entry.sha, entry.reason
+        );
+        for job in &entry.jobs {
+            let action = if job.will_run { "run" } else { "skip" };
+            let _ = writeln!(out, "  job {}: {action} ({})", job.job_id, job.reason);
+        }
+        if let Some(run) = &entry.run {
+            let run_text = workflow::exec::format_run_text(run);
+            for line in run_text.lines() {
+                let _ = writeln!(out, "  {line}");
+            }
+        }
+    }
+    out
+}
+
+fn run_workflow_replay_cli(args: &[String]) -> i32 {
+    let parsed = match parse_workflow_replay_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if parsed.execute && !parsed.approve {
+        eprintln!(
+            "Refusing to execute workflow events under Trust::Safe. Re-run with --approve to allow execution."
+        );
+        return 2;
+    }
+
+    let plan = match workflow::plan_from_snapshot(&parsed.request) {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    if !plan.launchable {
+        let rendered = if parsed.json {
+            match workflow::render::format_plan_json(&plan) {
+                Ok(out) => out,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 1;
+                }
+            }
+        } else {
+            workflow::render::format_plan_text(&plan)
+        };
+        if parsed.json {
+            println!("{rendered}");
+        } else {
+            print!("{rendered}");
+        }
+        return 2;
+    }
+
+    let events_bytes = match std::fs::read(&parsed.events_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!(
+                "Failed to read events file '{}': {e}",
+                parsed.events_path.display()
+            );
+            return 1;
+        }
+    };
+    let events: Vec<workflow::events::WorkflowEvent> = match serde_json::from_slice(&events_bytes) {
+        Ok(events) => events,
+        Err(e) => {
+            eprintln!(
+                "Failed to parse events file '{}': {e}",
+                parsed.events_path.display()
+            );
+            return 1;
+        }
+    };
+
+    let pinned_request = match &parsed.request {
+        workflow::snapshot::SnapshotRequest::GitCommit {
+            repo_path,
+            workflow_path,
+            ..
+        } => match &plan.source {
+            workflow::WorkflowSource::GitSnapshot { revision, .. } => {
+                workflow::snapshot::SnapshotRequest::GitCommit {
+                    repo_path: repo_path.clone(),
+                    revision: revision.clone(),
+                    workflow_path: workflow_path.clone(),
+                }
+            }
+            _ => parsed.request.clone(),
+        },
+        other => other.clone(),
+    };
+
+    let exec_ctx = if parsed.execute {
+        let (cache_root, lock) = match acquire_prep_lock(parsed.cache_dir.as_deref()) {
+            Ok(res) => res,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        };
+        let options = workflow::exec::ExecOptions {
+            allow_network_prep: parsed.allow_network,
+            limits: parsed.limits.clone(),
+            cache_root,
+        };
+        let step_runner = isolation::default_step_runner();
+        Some((options, step_runner, lock))
+    } else {
+        None
+    };
+
+    let mut seen_in_memory = std::collections::BTreeSet::new();
+    let mut entries = Vec::with_capacity(events.len());
+    let mut any_run_failed = false;
+
+    for event in &events {
+        let is_new = if let Some(state_dir) = parsed.state_dir.as_deref() {
+            let ts = if event.triggered_at > 0 {
+                event.triggered_at
+            } else {
+                runner::now()
+            };
+            match runner::record_delivery_in_board(state_dir, &event.delivery_id, ts) {
+                Ok(is_new) => is_new,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 1;
+                }
+            }
+        } else {
+            seen_in_memory.insert(event.delivery_id.clone())
+        };
+
+        if !is_new {
+            entries.push(workflow::events::EventReplayEntry {
+                delivery_id: event.delivery_id.clone(),
+                event: event.event,
+                sha: event.sha.clone(),
+                ref_name: event.ref_name.clone(),
+                decision: workflow::events::EventReplayDecision::Duplicate,
+                reason: format!("Duplicate delivery_id '{}'.", event.delivery_id),
+                jobs: Vec::new(),
+                run: None,
+            });
+            continue;
+        }
+
+        match workflow::events::match_workflow_event(&plan, event) {
+            workflow::events::TriggerMatchOutcome::Skipped { reason } => {
+                entries.push(workflow::events::EventReplayEntry {
+                    delivery_id: event.delivery_id.clone(),
+                    event: event.event,
+                    sha: event.sha.clone(),
+                    ref_name: event.ref_name.clone(),
+                    decision: workflow::events::EventReplayDecision::SkippedFilter,
+                    reason,
+                    jobs: Vec::new(),
+                    run: None,
+                });
+            }
+            workflow::events::TriggerMatchOutcome::Matched { detail, .. } => {
+                let jobs = workflow::exec::evaluate_event_job_decisions(&plan, event);
+                let run = exec_ctx.as_ref().map(|(options, step_runner, _lock)| {
+                    workflow::exec::execute_workflow_plan_for_event(
+                        &plan,
+                        &pinned_request,
+                        &parsed.scope,
+                        event,
+                        options,
+                        step_runner.as_ref(),
+                    )
+                });
+                if run.as_ref().is_some_and(|r| !r.passed) {
+                    any_run_failed = true;
+                }
+                entries.push(workflow::events::EventReplayEntry {
+                    delivery_id: event.delivery_id.clone(),
+                    event: event.event,
+                    sha: event.sha.clone(),
+                    ref_name: event.ref_name.clone(),
+                    decision: workflow::events::EventReplayDecision::Triggered,
+                    reason: detail,
+                    jobs,
+                    run,
+                });
+            }
+        }
+    }
+
+    let report = workflow::events::EventReplayReport {
+        schema_version: workflow::events::EVENT_REPLAY_SCHEMA_VERSION,
+        workflow_name: plan.name.clone(),
+        workflow_path: workflow_source_path(&plan.source),
+        entries,
+    };
+
+    if parsed.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(rendered) => println!("{rendered}"),
+            Err(e) => {
+                eprintln!("Failed to serialize replay report: {e}");
+                return 1;
+            }
+        }
+    } else {
+        print!("{}", format_replay_report_text(&report));
+    }
+
+    if any_run_failed {
+        2
+    } else {
+        0
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--workflow-plan") {
@@ -1579,6 +2141,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--workflow-compare") {
         std::process::exit(run_workflow_compare_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("--workflow-replay") {
+        std::process::exit(run_workflow_replay_cli(&args[1..]));
     }
     if let Some(r) = runner::cli(&args) {
         if let Err(e) = r {

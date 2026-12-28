@@ -6,7 +6,6 @@ use crate::workflow::{JobPlan, TriggerFilters, TriggerSpec, WorkflowPlan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[allow(dead_code)]
 pub const EVENT_REPLAY_SCHEMA_VERSION: u32 = 1;
 
 const DEFAULT_PR_TYPES: &[&str] = &["opened", "synchronize", "reopened"];
@@ -66,7 +65,6 @@ pub struct JobDecision {
     pub reason: String,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventReplayDecision {
@@ -75,7 +73,6 @@ pub enum EventReplayDecision {
     Duplicate,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventReplayEntry {
     pub delivery_id: String,
@@ -88,7 +85,6 @@ pub struct EventReplayEntry {
     pub run: Option<WorkflowRunResult>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventReplayReport {
     pub schema_version: u32,
@@ -188,7 +184,6 @@ fn check_path_filters(filters: &TriggerFilters, changed_paths: &[String]) -> Res
 }
 
 /// Matches a `WorkflowEvent` against a `WorkflowPlan`'s declared triggers.
-#[allow(dead_code)]
 pub fn match_workflow_event(plan: &WorkflowPlan, event: &WorkflowEvent) -> TriggerMatchOutcome {
     let mut reasons = Vec::new();
     for (idx, trigger) in plan.triggers.iter().enumerate() {

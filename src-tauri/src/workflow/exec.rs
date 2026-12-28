@@ -400,7 +400,6 @@ fn evaluate_job_condition(
 
 /// Evaluates job run/skip decisions for a workflow event in topological order without
 /// executing any job (assuming each scheduled job succeeds unless its condition is false).
-#[allow(dead_code)] // Wired by ISS-19 Task 3 (`--workflow-replay` dry-run).
 pub fn evaluate_event_job_decisions(
     plan: &WorkflowPlan,
     event: &WorkflowEvent,

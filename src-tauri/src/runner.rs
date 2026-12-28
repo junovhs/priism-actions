@@ -634,7 +634,6 @@ pub(super) fn read_board(config: &Config) -> Result<Board> {
 
 /// Atomically records `delivery_id` in `<state_dir>/board.json` for replay deduplication
 /// across process restarts. Returns `true` on first sight, `false` on duplicate.
-#[allow(dead_code)] // Wired by ISS-19 Task 3 (`--workflow-replay`).
 pub(crate) fn record_delivery_in_board(
     state_dir: &std::path::Path,
     delivery_id: &str,
