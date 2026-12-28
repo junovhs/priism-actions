@@ -28,7 +28,6 @@ pub struct ResolvedBrowserRuntime {
 /// Resolves browser and media runtime paths using host environment variables and
 /// standard read-only system locations. Returns an empty runtime when
 /// `config.enabled` is `false`.
-#[allow(dead_code)] // Wired into Linux sandbox execution in ISS-20 Task 2.
 pub fn resolve_browser_runtime(
     config: &BrowserProfileConfig,
 ) -> Result<ResolvedBrowserRuntime, String> {
