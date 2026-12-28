@@ -84,6 +84,14 @@ priism-actions --pause
 
 For a separate one-off Linux check with permission to execute the project script, run `priism-actions --check=OWNER/REPOSITORY`. It shares the worker’s job lock and returns a busy error if another job is running.
 
+## Rehearse a locked Node build on Linux
+
+From a source checkout of Priism Actions, run `scripts/check-node-build.sh /path/to/trusted/project REVISION`. Use a trusted commit with a version 2 or 3 npm lockfile and lint, typecheck, test and build scripts. Select the project's Node and npm versions on your PATH first.
+
+This development check takes the same job lock as the runner. It uses its own test budget of up to four CPUs, 4 GiB and 15 minutes per phase. The networked step sees only the package manifests and downloads public npm dependencies with SHA-512 integrity and install scripts disabled. The second step mounts that cache read-only, unpacks the pinned Git archive and runs a clean install and each check offline. A failure blocks the remaining steps. The script reports stage times and discards temporary inputs, logs and build outputs on exit. Browser checks, release inputs and deployment require separate verification.
+
+Run `scripts/test-node-build.sh` to check a successful build, failure at each stage, lockfile rejection and cleanup with a disposable project.
+
 ## Build and test on Linux
 
 Use recent Rust, Node.js 22.12+ or 24, npm, the [Tauri Linux prerequisites](https://v2.tauri.app/start/prerequisites/), GitHub CLI, Python 3, Bash, GNU tar, gzip, util-linux, systemd and Bubblewrap. The login button uses x-terminal-emulator. Tests need a working systemd user session and Bubblewrap user namespaces. The optional Windows adapter needs OpenSSH client tools.
