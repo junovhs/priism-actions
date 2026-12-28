@@ -81,6 +81,8 @@ fn execute_workflow_request(
         cache_root,
         selected_jobs,
         browser,
+        artifacts_dir: None,
+        host_registry: crate::isolation::hosts::HostRegistry::default(),
     };
     let result = execute_workflow_plan(&plan, req, scope, &options, step_runner);
     let log = format_run_text(&result);

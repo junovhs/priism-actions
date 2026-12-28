@@ -2111,6 +2111,8 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
             cache_root,
             selected_jobs: None,
             browser: workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: isolation::hosts::HostRegistry::default(),
         };
         let step_runner = isolation::default_step_runner();
         Some((options, step_runner, lock))

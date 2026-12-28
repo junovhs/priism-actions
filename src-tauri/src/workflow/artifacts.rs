@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Wired into JobRunResult/WorkflowRunResult in ISS-21 Task 2.
 pub struct ArtifactFileDigest {
     pub relative_path: String,
     pub size_bytes: u64,
@@ -20,7 +19,6 @@ pub struct ArtifactFileDigest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(dead_code)] // Wired into JobRunResult/WorkflowRunResult in ISS-21 Task 2.
 pub struct ArtifactRecord {
     pub name: String,
     pub job_id: String,
@@ -31,7 +29,6 @@ pub struct ArtifactRecord {
 }
 
 impl ArtifactRecord {
-    #[allow(dead_code)] // Wired in ISS-21 Task 2.
     pub fn compute_manifest_sha256(files: &[ArtifactFileDigest]) -> String {
         let mut sorted: Vec<&ArtifactFileDigest> = files.iter().collect();
         sorted.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -49,14 +46,12 @@ impl ArtifactRecord {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // Wired into execution/CLI in ISS-21 Task 2/3.
 pub struct ArtifactStore {
     root: PathBuf,
     max_total_bytes: u64,
 }
 
 impl ArtifactStore {
-    #[allow(dead_code)] // Wired by Task 2/3 host dispatcher and CLI.
     pub fn new(root: PathBuf) -> Result<Self, String> {
         Self::with_max_bytes(root, MAX_ARTIFACT_BYTES)
     }
@@ -88,7 +83,6 @@ impl ArtifactStore {
     /// Collects matching files from `workspace_root`, rejects escaping symlinks and path
     /// traversal, enforces `max_total_bytes`, computes per-file SHA-256 and deterministic
     /// `manifest_sha256`, and stores the artifact under `<root>/<name>/`.
-    #[allow(dead_code)] // Wired in ISS-21 Task 2.
     pub fn upload_from_workspace(
         &self,
         workspace_root: &Path,
@@ -193,7 +187,6 @@ impl ArtifactStore {
     }
 
     /// Reads the stored manifest for `name` and verifies its `manifest_sha256`.
-    #[allow(dead_code)] // Wired in ISS-21 Task 2.
     pub fn read_manifest(&self, name: &str) -> Result<ArtifactRecord, String> {
         let safe_name = sanitize_artifact_name(name)?;
         let manifest_path = self.root.join(&safe_name).join("manifest.json");
@@ -225,7 +218,6 @@ impl ArtifactStore {
 
     /// Verifies EVERY file's size and SHA-256 against the manifest BEFORE writing any
     /// file into `workspace_root[/<target_rel_path>]`. Rejects tampering and path escapes.
-    #[allow(dead_code)] // Wired in ISS-21 Task 2.
     pub fn download_to_workspace(
         &self,
         name: &str,
@@ -322,7 +314,6 @@ impl ArtifactStore {
 }
 
 /// Validates and returns a filesystem-safe artifact name.
-#[allow(dead_code)] // Wired in ISS-21 Task 2.
 pub fn sanitize_artifact_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     if name.is_empty() || name == "." || name == ".." {
@@ -346,7 +337,6 @@ pub fn sanitize_artifact_name(raw: &str) -> Result<String, String> {
 
 /// Validates a relative artifact path, rejecting empty strings, NUL bytes, backslashes,
 /// absolute paths, and `..` traversal segments.
-#[allow(dead_code)] // Wired in ISS-21 Task 2.
 pub fn validate_relative_artifact_path(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -380,7 +370,6 @@ pub fn validate_relative_artifact_path(raw: &str) -> Result<String, String> {
     Ok(normalized.to_string())
 }
 
-#[allow(dead_code)] // Wired in ISS-21 Task 2.
 fn ensure_within_root(root_canon: &Path, candidate: &Path, label: &str) -> Result<(), String> {
     let mut probe = candidate.to_path_buf();
     while !probe.exists() {
@@ -402,7 +391,6 @@ fn ensure_within_root(root_canon: &Path, candidate: &Path, label: &str) -> Resul
     Ok(())
 }
 
-#[allow(dead_code)] // Wired in ISS-21 Task 2.
 fn collect_pattern_matches(
     ws_canon: &Path,
     pattern: &str,
@@ -434,7 +422,6 @@ fn collect_pattern_matches(
     Ok(())
 }
 
-#[allow(dead_code)] // Wired in ISS-21 Task 2.
 fn walk_dir_sorted(
     ws_canon: &Path,
     dir: &Path,
