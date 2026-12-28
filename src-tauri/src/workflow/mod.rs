@@ -1,0 +1,226 @@
+pub mod actions;
+pub mod parser;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub const WORKFLOW_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowSource {
+    GitSnapshot {
+        repo_path: String,
+        revision: String,
+        workflow_path: String,
+    },
+    Archive {
+        archive_path: String,
+        workflow_path: String,
+    },
+    File {
+        path: String,
+    },
+    Inline {
+        workflow_path: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPlan {
+    pub schema_version: u32,
+    pub source: WorkflowSource,
+    pub sha256: String,
+    pub name: Option<String>,
+    pub triggers: Vec<TriggerSpec>,
+    pub permissions: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub defaults: RunDefaults,
+    pub jobs: Vec<JobPlan>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub launchable: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerFilters {
+    pub branches: Vec<String>,
+    pub branches_ignore: Vec<String>,
+    pub tags: Vec<String>,
+    pub tags_ignore: Vec<String>,
+    pub paths: Vec<String>,
+    pub paths_ignore: Vec<String>,
+    pub types: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum TriggerSpec {
+    Push(TriggerFilters),
+    PullRequest(TriggerFilters),
+    WorkflowDispatch { inputs: BTreeMap<String, String> },
+    Schedule { crons: Vec<String> },
+    Unsupported { event_name: String },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDefaults {
+    pub shell: Option<String>,
+    pub working_directory: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    Linux,
+    Windows,
+    Macos,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerSpec {
+    pub labels: Vec<String>,
+    pub host_os: HostOs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobPlan {
+    pub id: String,
+    pub name: Option<String>,
+    pub runner: RunnerSpec,
+    pub needs: Vec<String>,
+    pub condition: Option<String>,
+    pub permissions: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub defaults: RunDefaults,
+    pub timeout_minutes: Option<u32>,
+    pub checkout: Option<CheckoutSpec>,
+    pub tool_setups: Vec<ToolSetupSpec>,
+    pub steps: Vec<StepPlan>,
+    pub launchable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepPlan {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub condition: Option<String>,
+    pub continue_on_error: bool,
+    pub timeout_minutes: Option<u32>,
+    pub env: BTreeMap<String, String>,
+    pub kind: StepKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepKind {
+    Checkout(CheckoutSpec),
+    SetupPython(SetupPythonSpec),
+    SetupNode(SetupNodeSpec),
+    Run(RunSpec),
+    UnsupportedAction {
+        uses: String,
+        action: Option<ActionRef>,
+        with: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionRef {
+    pub raw: String,
+    pub repository: String,
+    pub reference: String,
+    pub pinned_sha: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutSpec {
+    pub action: ActionRef,
+    pub ref_name: Option<String>,
+    pub path: Option<String>,
+    pub fetch_depth: Option<u32>,
+    pub submodules: Option<String>,
+    pub persist_credentials: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPythonSpec {
+    pub action: ActionRef,
+    pub python_version: String,
+    pub cache: Option<String>,
+    pub cache_dependency_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupNodeSpec {
+    pub action: ActionRef,
+    pub node_version: String,
+    pub cache: Option<String>,
+    pub cache_dependency_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ToolSetupSpec {
+    Python(SetupPythonSpec),
+    Node(SetupNodeSpec),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSpec {
+    pub command: String,
+    pub working_directory: String,
+    pub explicit_working_directory: Option<String>,
+    pub shell: String,
+    pub explicit_shell: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCode {
+    YamlSyntax,
+    InvalidStructure,
+    MissingRequiredField,
+    InvalidValue,
+    UnsupportedTrigger,
+    DeferredTrigger,
+    UnsupportedRunner,
+    UnsupportedAction,
+    UnsupportedActionInput,
+    UnsupportedFeature,
+    UnsupportedExpression,
+    UnsupportedPermission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: DiagnosticCode,
+    pub path: String,
+    pub job_id: Option<String>,
+    pub step_index: Option<usize>,
+    pub message: String,
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub fn plan_workflow_yaml(source: WorkflowSource, yaml: &str) -> WorkflowPlan {
+    parser::parse_workflow_yaml(source, yaml)
+}

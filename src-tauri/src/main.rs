@@ -2,6 +2,7 @@ mod github;
 mod runner;
 #[cfg(any(test, not(target_os = "linux")))]
 mod source;
+mod workflow;
 use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::{
