@@ -2,7 +2,7 @@
 
 Use a desktop computer to check the default branches of all the GitHub projects you administer. Pick a personal account or an organization once. The desktop app discovers projects, and a background worker watches for changes after the window closes.
 
-**This is an early prototype.** It runs local checks independently of GitHub Actions. It does not interpret workflow YAML, take jobs from GitHub's runner queue, report checks back to pull requests or deploy applications.
+**This is an early prototype.** It runs local checks independently of GitHub Actions. On Linux it can also run a supported subset of your existing GitHub Actions workflows from a pinned commit. It does not take jobs from GitHub's runner queue, report checks back to pull requests or deploy applications.
 
 ## Desktop support
 
@@ -35,6 +35,24 @@ The Linux shell can use tools under /usr. No dependency downloads, persistent ca
 set -eu
 python3 -I -m unittest discover -s tests
 ```
+
+## Moving a job off GitHub
+
+Running a workflow here does not stop GitHub from running it too. To move a job, preview the change, read the diff, then approve that exact preview.
+
+```sh
+priism-actions --workflow-migrate preview --workflow-file .github/workflows/ci.yml --jobs lint --required-check "NAME"
+priism-actions --workflow-migrate apply --workflow-file .github/workflows/ci.yml --jobs lint --required-check "NAME" --approve PREVIEW_DIGEST
+priism-actions --workflow-migrate rollback --workflow-file .github/workflows/ci.yml --switch-id SWITCH_ID --approve
+```
+
+These commands edit the file on your disk only. Nothing changes on GitHub until you commit and push it.
+
+- The moved job gets an `if: false` guard with a `priism-actions:routed=local` comment. GitHub skips it. Priism reads the comment, restores the original condition and runs that job. Once a workflow has a moved job, Priism runs only the moved ones.
+- If your computer is off, the job waits. When it is back, Priism checks the latest commit. It never falls back to GitHub.
+- List every required status check with `--required-check`. Priism cannot look them up. GitHub counts a skipped job as successful, so moving a required check would let pull requests merge untested. Priism refuses.
+- Priism also refuses deployments, jobs that use secrets or write permissions, and jobs whose `needs` would be split between GitHub and your computer.
+- Rollback restores the original file exactly. It refuses if the file has changed since the switch.
 
 ## Optional Windows VM
 

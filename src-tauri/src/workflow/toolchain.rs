@@ -534,7 +534,9 @@ fn parse_version_output(kind: ToolKind, text: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[test]
@@ -585,6 +587,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // The fake tools are shell scripts.
     fn picks_highest_matching_version_and_reports_available_on_miss() {
         let dir = tempdir().unwrap();
         let make_fake_tool = |root: &Path, name: &str, output: &str| {
@@ -633,6 +636,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // The fake tools are shell scripts.
     fn resolves_rust_toolchain_by_channel_and_semver_and_skips_rustup_proxy() {
         let dir = tempdir().unwrap();
         let make_fake_rust = |root: &Path, rustc_out: &str| {

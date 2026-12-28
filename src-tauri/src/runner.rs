@@ -53,6 +53,9 @@ pub(super) fn job_slot() -> Result<Option<fs::File>> {
     }
 }
 
+#[cfg(test)]
+pub(super) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn save<T: Serialize>(name: &str, obj: &T) -> Result<()> {
     replace_file(&root(), name, |file| {
         serde_json::to_writer(file, obj).map_err(|e| e.to_string())
@@ -1155,8 +1158,7 @@ mod tests {
 
     #[test]
     fn state_dir_env_override_honored_and_empty_falls_back() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("PRIISM_STATE_DIR");
 
         std::env::remove_var("PRIISM_STATE_DIR");

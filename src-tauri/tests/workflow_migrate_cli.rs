@@ -14,6 +14,15 @@ fn run_cli(args: &[&str]) -> Output {
         .expect("run priism-actions CLI")
 }
 
+/// Warnings about a job targeting another OS would block an unattended apply.
+const HOST_LABEL: &str = if cfg!(windows) {
+    "windows-latest"
+} else if cfg!(target_os = "macos") {
+    "macos-latest"
+} else {
+    "ubuntu-latest"
+};
+
 fn write_events(path: &Path, delivery_ids: &[&str]) {
     let events: Vec<Value> = delivery_ids
         .iter()
@@ -66,8 +75,8 @@ jobs:
       contents: write
     steps:
       - run: echo deploy
-"#;
-    fs::write(&wf_path, original_yaml).unwrap();
+"#.replace("ubuntu-latest", HOST_LABEL);
+    fs::write(&wf_path, &original_yaml).unwrap();
 
     // (1) Before switch: simulate -> hosted=1, local=0 for every job.
     let ev_before = dir.path().join("ev-before.json");
@@ -123,7 +132,7 @@ jobs:
         .iter()
         .any(|w| w["code"] == "deployment_or_write_job" && w["blocking"] == true));
 
-    // (2b) Preview warnings on `lint` with `--required-check lint` -> RequiredStatusCheck + DownstreamNeedsDependency, exit 0.
+    // (2b) Preview warnings on `lint` with `--required-check lint` -> RequiredStatusCheck + DownstreamNeedsDependency block, exit 2.
     let out = run_cli(&[
         "--workflow-migrate",
         "preview",
@@ -137,12 +146,12 @@ jobs:
     ]);
     assert_eq!(
         out.status.code(),
-        Some(0),
+        Some(2),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let warn_plan: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(warn_plan["safe_to_apply"], true);
+    assert_eq!(warn_plan["safe_to_apply"], false);
     let warn_codes: Vec<&str> = warn_plan["warnings"]
         .as_array()
         .unwrap()
@@ -208,8 +217,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo unit
-"#;
-    fs::write(&clean_wf, clean_yaml).unwrap();
+"#.replace("ubuntu-latest", HOST_LABEL);
+    fs::write(&clean_wf, &clean_yaml).unwrap();
 
     let preview_out = run_cli(&[
         "--workflow-migrate",
@@ -352,7 +361,7 @@ jobs:
         use std::os::unix::fs::PermissionsExt;
         let fail_wf = dir.path().join("fail.yml");
         let fail_str = fail_wf.to_str().unwrap();
-        fs::write(&fail_wf, clean_yaml).unwrap();
+        fs::write(&fail_wf, &clean_yaml).unwrap();
         let ro_state_file = dir.path().join("ro-state");
         fs::create_dir_all(&ro_state_file).unwrap();
         // Make parent dir read-only so routing.json temp file cannot be created.

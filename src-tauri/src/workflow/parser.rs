@@ -238,6 +238,7 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
         jobs,
         diagnostics,
         launchable,
+        routed_local: Vec::new(),
     }
 }
 
@@ -259,6 +260,7 @@ fn empty_plan(
         jobs: Vec::new(),
         diagnostics,
         launchable: false,
+        routed_local: Vec::new(),
     }
 }
 

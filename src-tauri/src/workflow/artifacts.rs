@@ -523,6 +523,18 @@ fn walk_dir_sorted(
 
 #[cfg(test)]
 mod tests {
+    /// Windows only allows symlinks with Developer Mode or admin rights.
+    fn symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(target, link) {
+            eprintln!("skipped: cannot create symlinks here: {e}");
+            return false;
+        }
+        true
+    }
+
     use super::*;
 
     #[test]
@@ -696,15 +708,9 @@ mod tests {
         let escaped_file = outside.path().join("ESCAPED_FILE");
         let link_dir = ws_down.path().join("fetched/dist");
         fs::create_dir_all(&link_dir).unwrap();
-        let status = std::process::Command::new("ln")
-            .args([
-                "-s",
-                escaped_file.to_str().unwrap(),
-                link_dir.join("app.bin").to_str().unwrap(),
-            ])
-            .status()
-            .expect("ln -s");
-        assert!(status.success());
+        if !symlink(&escaped_file, &link_dir.join("app.bin")) {
+            return;
+        }
 
         let err = store
             .download_to_workspace("pkg", ws_down.path(), Some("fetched"))
@@ -722,15 +728,9 @@ mod tests {
         // Case 2: dangling symlink at an intermediate directory (dest_root).
         let ws_down2 = tempfile::tempdir().unwrap();
         let escaped_dir = outside.path().join("ESCAPED_DIR");
-        let status2 = std::process::Command::new("ln")
-            .args([
-                "-s",
-                escaped_dir.to_str().unwrap(),
-                ws_down2.path().join("fetched").to_str().unwrap(),
-            ])
-            .status()
-            .expect("ln -s");
-        assert!(status2.success());
+        if !symlink(&escaped_dir, &ws_down2.path().join("fetched")) {
+            return;
+        }
 
         let err2 = store
             .download_to_workspace("pkg", ws_down2.path(), Some("fetched"))
@@ -791,15 +791,9 @@ mod tests {
         assert!(err.contains("matched no files"), "err: {err}");
 
         // Symlink inside matched directory is still rejected during glob upload.
-        let status = std::process::Command::new("ln")
-            .args([
-                "-s",
-                ws.path().join("dist/a.tar.gz").to_str().unwrap(),
-                ws.path().join("dist/evil.tar.gz").to_str().unwrap(),
-            ])
-            .status()
-            .expect("ln -s");
-        assert!(status.success());
+        if !symlink(&ws.path().join("dist/a.tar.gz"), &ws.path().join("dist/evil.tar.gz")) {
+            return;
+        }
         let sym_err = store
             .upload_from_workspace(
                 ws.path(),

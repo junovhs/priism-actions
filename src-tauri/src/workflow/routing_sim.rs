@@ -374,7 +374,7 @@ mod tests {
     use std::fs;
 
     fn sample_workflow() -> &'static str {
-        r#"name: CI
+        const YAML: &str = r#"name: CI
 on:
   push:
     branches: [main]
@@ -388,7 +388,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo unit
-"#
+"#;
+        static LOCAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        LOCAL.get_or_init(|| {
+            let label = match std::env::consts::OS {
+                "windows" => "windows-latest",
+                "macos" => "macos-latest",
+                _ => "ubuntu-latest",
+            };
+            YAML.replace("ubuntu-latest", label)
+        })
     }
 
     fn push_event(delivery_id: &str) -> WorkflowEvent {

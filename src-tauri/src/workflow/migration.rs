@@ -38,6 +38,7 @@ pub enum SwitchState {
 pub enum MigrationWarningCode {
     RequiredStatusCheck,
     DownstreamNeedsDependency,
+    UpstreamNeedsDependency,
     DeploymentOrWriteJob,
     DynamicOrMatrixJob,
     UnsupportedJobCondition,
@@ -221,6 +222,7 @@ pub fn preview_migration(
         &original_yaml_sha256,
         &patched_yaml_sha256,
         &selected_unique,
+        &warnings,
     );
     let unified_diff = build_unified_diff(workflow_path, yaml, &patched_yaml);
 
@@ -519,11 +521,12 @@ fn compute_preview_digest(
     original_sha: &str,
     patched_sha: &str,
     selected_jobs: &[String],
+    warnings: &[MigrationWarning],
 ) -> String {
     let mut sorted = selected_jobs.to_vec();
     sorted.sort();
     let payload = format!(
-        "{workflow_path}\n{original_sha}\n{patched_sha}\n{}",
+        "{workflow_path}\n{original_sha}\n{patched_sha}\n{}\n{warnings:?}",
         sorted.join(",")
     );
     sha256_hex(payload.as_bytes())
@@ -603,10 +606,10 @@ fn analyze_migration_safety(
         if id_matches || name_matches {
             warnings.push(MigrationWarning {
                 code: MigrationWarningCode::RequiredStatusCheck,
-                blocking: false,
+                blocking: true,
                 job_id: Some(job_id.clone()),
                 message: format!(
-                    "Job '{job_id}' matches a required status check; gating it on GitHub may leave PR checks waiting."
+                    "Job '{job_id}' is a required status check. GitHub reports a skipped job as successful, so moving it would let pull requests merge untested."
                 ),
             });
         }
@@ -643,6 +646,30 @@ fn analyze_migration_safety(
                 message: format!(
                     "Job '{job_id}' targets {:?}, which does not match this host OS ({:?}).",
                     non_local.runner.host_os, local_os
+                ),
+            });
+        }
+
+        // Priism cannot see the results of jobs that stay on GitHub.
+        let unmoved: BTreeSet<&str> = matching_jobs
+            .iter()
+            .flat_map(|j| j.needs.iter())
+            .filter(|dep| {
+                !plan
+                    .jobs
+                    .iter()
+                    .any(|j| j.id == **dep && is_job_selected(j, selected_set))
+            })
+            .map(String::as_str)
+            .collect();
+        if !unmoved.is_empty() {
+            warnings.push(MigrationWarning {
+                code: MigrationWarningCode::UpstreamNeedsDependency,
+                blocking: true,
+                job_id: Some(job_id.clone()),
+                message: format!(
+                    "Job '{job_id}' needs job(s) that stay on GitHub: {}. Priism cannot see their results, so it would never run. Move both or leave both.",
+                    unmoved.into_iter().collect::<Vec<_>>().join(", ")
                 ),
             });
         }
@@ -692,10 +719,10 @@ fn analyze_migration_safety(
         if !dep_hits.is_empty() {
             warnings.push(MigrationWarning {
                 code: MigrationWarningCode::DownstreamNeedsDependency,
-                blocking: false,
+                blocking: true,
                 job_id: Some(job.id.clone()),
                 message: format!(
-                    "Unmoved downstream job '{}' depends on selected job(s): {}. Gating upstream with 'if: false' on GitHub will skip it.",
+                    "Unmoved downstream job '{}' depends on selected job(s): {}. GitHub would skip it too. Move both or leave both.",
                     job.id,
                     dep_hits.join(", ")
                 ),
@@ -754,7 +781,16 @@ fn detect_deployment_or_write_reason(
 
 fn contains_secrets_reference(line: &str) -> bool {
     let code = strip_inline_comment(line);
-    code.to_ascii_lowercase().contains("secrets.")
+    let code = code.to_ascii_lowercase();
+    if code.contains("secrets.") {
+        return true;
+    }
+    // Also catch secrets['NAME'] and toJSON(secrets) inside expressions.
+    code.split("${{").skip(1).any(|part| {
+        let expr = part.split("}}").next().unwrap_or(part);
+        expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .any(|word| word == "secrets")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -967,6 +1003,87 @@ fn strip_outer_expression(expr: &str) -> String {
     t.to_string()
 }
 
+const GUARD_PREFIX: &str = "false && (";
+
+fn decode_yaml_scalar(raw: &str) -> Option<String> {
+    let docs = yaml_rust2::YamlLoader::load_from_str(raw).ok()?;
+    match docs.first()? {
+        yaml_rust2::Yaml::String(s) => Some(s.clone()),
+        yaml_rust2::Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Quotes only when a plain scalar would be misread as a mapping or a comment.
+fn encode_yaml_scalar(value: &str) -> String {
+    if value.contains(": ") || value.contains(" #") || value.ends_with(':') {
+        format!("'{}'", value.replace('\'', "''"))
+    } else {
+        value.to_string()
+    }
+}
+
+/// What the local runner should execute for a committed workflow.
+///
+/// The guard comment in the YAML is the routing record. It travels with the commit, so
+/// GitHub and every Priism machine agree on who owns a job without sharing any state.
+/// Returns the YAML with each guarded job's original condition restored, plus the ids of
+/// those jobs. A guard that no longer starts with `false` runs on GitHub, so it is not local.
+pub fn local_view(yaml: &str) -> (String, Vec<String>) {
+    let lines = split_lines_preserving_endings(yaml);
+    let mut routed = Vec::new();
+    let mut replacements: Vec<(usize, Option<String>)> = Vec::new();
+    for block in find_job_blocks(&lines) {
+        let mut prop_indent = None;
+        for idx in block.body_start..block.body_end {
+            let text = lines[idx].text;
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = leading_spaces(text);
+            if indent != *prop_indent.get_or_insert(indent) {
+                continue;
+            }
+            let Some((key, rest)) = split_yaml_mapping_key(trimmed) else {
+                continue;
+            };
+            let value = strip_inline_comment(rest);
+            if unquote_yaml_key(key) != "if" || !rest[value.len()..].contains(ROUTED_LOCAL_MARKER) {
+                continue;
+            }
+            let Some(guard) = decode_yaml_scalar(value) else {
+                continue;
+            };
+            if guard == "false" {
+                replacements.push((idx, None));
+            } else if let Some(inner) = guard
+                .strip_prefix(GUARD_PREFIX)
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let quoted = inner.replace('\'', "''");
+                replacements.push((idx, Some(format!("{}if: '{quoted}'", " ".repeat(indent)))));
+            } else {
+                continue;
+            }
+            routed.push(block.id.clone());
+        }
+    }
+    if routed.is_empty() {
+        return (yaml.to_string(), routed);
+    }
+    let mut out = String::with_capacity(yaml.len());
+    for (idx, line) in lines.iter().enumerate() {
+        match replacements.iter().find(|(i, _)| *i == idx) {
+            Some((_, None)) => continue,
+            Some((_, Some(text))) => out.push_str(text),
+            None => out.push_str(line.text),
+        }
+        out.push_str(line.eol);
+    }
+    (out, routed)
+}
+
 fn patch_workflow_yaml(
     yaml: &str,
     selected_jobs: &[String],
@@ -1017,11 +1134,15 @@ fn patch_workflow_yaml(
                             ));
                         }
                         let indent_str = " ".repeat(p_indent);
-                        let inner = strip_outer_expression(raw_cond);
+                        let condition = decode_yaml_scalar(raw_cond).ok_or_else(|| {
+                            format!("Job '{job_id}' has an 'if:' that is not a single-line value; refusing unsafe patch.")
+                        })?;
+                        let inner = strip_outer_expression(&condition);
+                        let guard = encode_yaml_scalar(&format!("{GUARD_PREFIX}{inner})"));
                         let patched = format!(
-                            "{indent_str}if: false && ({inner}) # {ROUTED_LOCAL_MARKER} job={job_id}"
+                            "{indent_str}if: {guard} # {ROUTED_LOCAL_MARKER} job={job_id}"
                         );
-                        existing_if = Some((line_idx, patched, Some(raw_cond.to_string())));
+                        existing_if = Some((line_idx, patched, Some(condition)));
                     }
                 }
             }
@@ -1173,7 +1294,17 @@ fn build_unified_diff(workflow_path: &str, before: &str, after: &str) -> String 
 mod tests {
     use super::*;
 
-    const BASIC_WORKFLOW: &str = r#"# Top-level comment preserved verbatim
+    /// `runs-on` label for this machine, so warnings do not depend on the test host.
+    fn on_this_host(yaml: &str) -> String {
+        let label = match current_host_os() {
+            HostOs::Windows => "windows-latest",
+            HostOs::Macos => "macos-latest",
+            _ => "ubuntu-latest",
+        };
+        yaml.replace("ubuntu-latest", label)
+    }
+
+    const BASIC_WORKFLOW_TEMPLATE: &str = r#"# Top-level comment preserved verbatim
 name: CI
 on:
   push:
@@ -1197,9 +1328,11 @@ jobs:
 
     #[test]
     fn surgical_patch_preserves_comments_and_unrelated_jobs() {
+        let basic_workflow = on_this_host(BASIC_WORKFLOW_TEMPLATE);
+        let basic_workflow = basic_workflow.as_str();
         let plan = preview_migration(
             ".github/workflows/ci.yml",
-            BASIC_WORKFLOW,
+            basic_workflow,
             &["check".to_string()],
             &[],
         )
@@ -1351,14 +1484,16 @@ jobs:
 
     #[test]
     fn apply_rejects_bad_digest_drift_and_blocking_warnings() {
+        let basic_workflow = on_this_host(BASIC_WORKFLOW_TEMPLATE);
+        let basic_workflow = basic_workflow.as_str();
         let dir = tempfile::tempdir().expect("tempdir");
         let wf = dir.path().join("ci.yml");
         let state = dir.path().join("state");
-        fs::write(&wf, BASIC_WORKFLOW).expect("write workflow");
+        fs::write(&wf, basic_workflow).expect("write workflow");
 
         let plan = preview_migration(
             wf.to_str().unwrap(),
-            BASIC_WORKFLOW,
+            basic_workflow,
             &["check".to_string()],
             &[],
         )
@@ -1370,14 +1505,14 @@ jobs:
         assert!(err.contains("Approval digest mismatch"));
 
         // Drift rejected.
-        let drifted = format!("{BASIC_WORKFLOW}\n# drifted\n");
+        let drifted = format!("{basic_workflow}\n# drifted\n");
         fs::write(&wf, &drifted).expect("drift workflow");
         let err = apply_migration_switch(&wf, &state, &plan, &plan.preview_digest, false, 100)
             .expect_err("drift must fail");
         assert!(err.contains("drifted"));
 
         // Restore original content, test blocking warning rejection.
-        fs::write(&wf, BASIC_WORKFLOW).expect("restore");
+        fs::write(&wf, basic_workflow).expect("restore");
         let mut blocked_plan = plan.clone();
         blocked_plan.warnings.push(MigrationWarning {
             code: MigrationWarningCode::DeploymentOrWriteJob,
@@ -1399,13 +1534,15 @@ jobs:
 
     #[test]
     fn apply_and_rollback_restore_exact_bytes_and_flip_routing_state() {
+        let basic_workflow = on_this_host(BASIC_WORKFLOW_TEMPLATE);
+        let basic_workflow = basic_workflow.as_str();
         let dir = tempfile::tempdir().expect("tempdir");
         let wf = dir.path().join("ci.yml");
         let state = dir.path().join("state");
-        fs::write(&wf, BASIC_WORKFLOW).expect("write workflow");
+        fs::write(&wf, basic_workflow).expect("write workflow");
 
         let wf_key = wf.to_str().unwrap();
-        let plan = preview_migration(wf_key, BASIC_WORKFLOW, &["check".to_string()], &[])
+        let plan = preview_migration(wf_key, basic_workflow, &["check".to_string()], &[])
             .expect("preview");
 
         let record = apply_migration_switch(&wf, &state, &plan, &plan.preview_digest, false, 1000)
@@ -1435,7 +1572,7 @@ jobs:
         let rolled = rollback_migration_switch(&wf, &state, &record.switch_id, 1010)
             .expect("rollback should succeed");
         assert_eq!(rolled.state, SwitchState::RolledBack);
-        assert_eq!(fs::read_to_string(&wf).unwrap(), BASIC_WORKFLOW);
+        assert_eq!(fs::read_to_string(&wf).unwrap(), basic_workflow);
 
         let table_after = load_routing_table(&state).expect("load routing after rollback");
         assert_eq!(
@@ -1447,14 +1584,16 @@ jobs:
 
     #[test]
     fn failed_switch_on_unwritable_state_dir_restores_exact_original_yaml() {
+        let basic_workflow = on_this_host(BASIC_WORKFLOW_TEMPLATE);
+        let basic_workflow = basic_workflow.as_str();
         let dir = tempfile::tempdir().expect("tempdir");
         let wf = dir.path().join("ci.yml");
         let state = dir.path().join("state");
-        fs::write(&wf, BASIC_WORKFLOW).expect("write workflow");
+        fs::write(&wf, basic_workflow).expect("write workflow");
 
         let plan = preview_migration(
             wf.to_str().unwrap(),
-            BASIC_WORKFLOW,
+            basic_workflow,
             &["check".to_string()],
             &[],
         )
@@ -1486,16 +1625,18 @@ jobs:
 
         // Verify original workflow YAML was restored byte-for-byte with zero partial state.
         let after = fs::read_to_string(&wf).expect("read workflow after failure");
-        assert_eq!(after, BASIC_WORKFLOW);
+        assert_eq!(after, basic_workflow);
         assert!(!after.contains(ROUTED_LOCAL_MARKER));
         assert!(!state.join(ROUTING_TABLE_FILE).exists());
     }
 
     #[test]
     fn format_migration_plan_text_includes_key_fields() {
+        let basic_workflow = on_this_host(BASIC_WORKFLOW_TEMPLATE);
+        let basic_workflow = basic_workflow.as_str();
         let plan = preview_migration(
             ".github/workflows/ci.yml",
-            BASIC_WORKFLOW,
+            basic_workflow,
             &["check".to_string()],
             &[],
         )
@@ -1506,5 +1647,54 @@ jobs:
         assert!(text.contains(OFFLINE_POLICY));
         assert!(text.contains("check"));
         assert!(text.contains("lint"));
+    }
+
+    #[test]
+    fn quoted_conditions_round_trip_between_github_and_local() {
+        for condition in [
+            r#""github.ref == 'refs/heads/main'""#,
+            "${{ github.event_name == 'push' }}",
+            "\"contains(github.ref, 'a: b # c')\"",
+        ] {
+            let yaml = format!(
+                "on: push\njobs:\n  build:\n    if: {condition}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+            );
+            let source = || WorkflowSource::File { path: "ci.yml".into() };
+            let before = plan_workflow_yaml(source(), &yaml).jobs[0].condition.clone().unwrap();
+            let plan = preview_migration("ci.yml", &yaml, &["build".into()], &[]).unwrap();
+
+            // A quote left inside the guard would make GitHub reject the whole workflow.
+            let hosted = plan_workflow_yaml(source(), &plan.patched_yaml);
+            assert_eq!(
+                hosted.jobs[0].condition.as_deref(),
+                Some(format!("false && ({})", strip_outer_expression(&before)).as_str())
+            );
+            let (local, routed) = local_view(&plan.patched_yaml);
+            assert_eq!(routed, ["build"]);
+            assert_eq!(
+                plan_workflow_yaml(source(), &local).jobs[0].condition.as_deref(),
+                Some(strip_outer_expression(&before).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn approval_does_not_carry_over_when_required_checks_are_dropped() {
+        let jobs = ["check".to_string()];
+        let gated =
+            preview_migration("ci.yml", BASIC_WORKFLOW_TEMPLATE, &jobs, &["check".into()]).unwrap();
+        let ungated = preview_migration("ci.yml", BASIC_WORKFLOW_TEMPLATE, &jobs, &[]).unwrap();
+        assert!(!gated.safe_to_apply);
+        assert_ne!(gated.preview_digest, ungated.preview_digest);
+    }
+
+    #[test]
+    fn refuses_a_job_whose_upstream_stays_on_github() {
+        let yaml = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n  test:\n    needs: build\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+        let blocked = preview_migration("ci.yml", yaml, &["test".into()], &[]).unwrap();
+        assert!(!blocked.safe_to_apply);
+        let both =
+            preview_migration("ci.yml", yaml, &["build".into(), "test".into()], &[]).unwrap();
+        assert!(both.safe_to_apply);
     }
 }

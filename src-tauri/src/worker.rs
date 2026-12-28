@@ -1,7 +1,9 @@
 use super::*;
 use crate::workflow::exec::{execute_workflow_plan, format_run_text, ExecOptions, StepRunner};
 use crate::workflow::limits::ResourceLimits;
-use crate::workflow::snapshot::{SnapshotRequest, DEFAULT_WORKFLOW_PATH};
+#[cfg(any(test, target_os = "linux"))]
+use crate::workflow::snapshot::DEFAULT_WORKFLOW_PATH;
+use crate::workflow::snapshot::SnapshotRequest;
 use std::thread::{self, JoinHandle};
 
 fn is_linux_trusted(item: &Item, config: &Config) -> bool {
@@ -42,6 +44,7 @@ fn execute_workflow_request(
             });
         }
     };
+    let selected_jobs = selected_jobs.or_else(|| plan.default_job_selection());
     if let Some(selected) = selected_jobs.as_deref() {
         let mut errors = Vec::new();
         if selected.is_empty() {
@@ -419,8 +422,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct CountingSession {
         step_calls: Arc<AtomicUsize>,
     }
@@ -447,6 +448,14 @@ mod tests {
             }
         }
     }
+
+    const HOST_LABEL: &str = if cfg!(windows) {
+        "windows-latest"
+    } else if cfg!(target_os = "macos") {
+        "macos-latest"
+    } else {
+        "ubuntu-latest"
+    };
 
     struct CountingRunner {
         open_calls: Arc<AtomicUsize>,
@@ -493,12 +502,16 @@ mod tests {
     }
 
     fn init_temp_workflow_repo() -> (tempfile::TempDir, String) {
+        workflow_repo("name: CI\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n")
+    }
+
+    fn workflow_repo(yaml: &str) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let wf_dir = dir.path().join(".github/workflows");
         fs::create_dir_all(&wf_dir).unwrap();
         fs::write(
             wf_dir.join("ci.yml"),
-            "name: CI\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            yaml.replace("ubuntu-latest", HOST_LABEL),
         )
         .unwrap();
         let git = |args: &[&str]| {
@@ -528,7 +541,7 @@ mod tests {
 
     #[test]
     fn queue_trust_gate_job_slot_and_approved_workflow_execution() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let state_dir = tempfile::tempdir().unwrap();
         let _env = EnvGuard::set(state_dir.path());
         let (repo_dir, sha) = init_temp_workflow_repo();
@@ -628,6 +641,59 @@ mod tests {
         assert_eq!(wf.revision, sha);
         assert_eq!(wf.jobs.len(), 1);
         assert!(persisted.running.is_none());
+    }
+
+    /// GitHub skips the guarded job, so if this machine skipped it too, or ran the
+    /// other one, a check would silently vanish or run twice.
+    #[test]
+    fn a_moved_job_runs_here_and_the_others_do_not() {
+        let yaml = format!(
+            "on: push\njobs:\n  moved:\n    if: github.event_name == 'push'\n    runs-on: {HOST_LABEL}\n    steps:\n      - run: echo moved\n  hosted:\n    runs-on: {HOST_LABEL}\n    steps:\n      - run: echo hosted\n"
+        );
+        let run = |yaml: &str| {
+            let (repo, sha) = workflow_repo(yaml);
+            let cache = tempfile::tempdir().unwrap();
+            let runner = CountingRunner {
+                open_calls: Arc::default(),
+                step_calls: Arc::default(),
+            };
+            let run = execute_workflow_request(
+                &SnapshotRequest::GitCommit {
+                    repo_path: repo.path().to_string_lossy().into_owned(),
+                    revision: sha.clone(),
+                    workflow_path: DEFAULT_WORKFLOW_PATH.into(),
+                },
+                "o/r",
+                &sha,
+                cache.path().to_path_buf(),
+                ResourceLimits::workflow_default(),
+                false,
+                None,
+                Default::default(),
+                None,
+                Default::default(),
+                &runner,
+            )
+            .unwrap();
+            run.workflow
+                .unwrap()
+                .jobs
+                .into_iter()
+                .map(|j| (j.job_id, j.status))
+                .collect::<Vec<_>>()
+        };
+        use crate::workflow::exec::JobStatus::{Passed, Skipped};
+        let plan =
+            crate::workflow::migration::preview_migration("ci.yml", &yaml, &["moved".into()], &[])
+                .unwrap();
+        assert_eq!(
+            run(&plan.patched_yaml),
+            [("moved".to_owned(), Passed), ("hosted".to_owned(), Skipped)]
+        );
+        assert_eq!(
+            run(&yaml),
+            [("moved".to_owned(), Passed), ("hosted".to_owned(), Passed)]
+        );
     }
 
     #[cfg(target_os = "linux")]

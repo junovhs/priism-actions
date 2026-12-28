@@ -1091,7 +1091,7 @@ mod tests {
             selected_jobs: None,
             browser: BrowserProfileConfig::default(),
             artifacts_dir: None,
-            host_registry: HostRegistry::default(),
+            host_registry: HostRegistry::with_local_os(HostOs::Linux, BTreeMap::new()),
         }
     }
 

@@ -1270,7 +1270,7 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
 }
 
 fn run_workflow_run_cli(args: &[String]) -> i32 {
-    let parsed = match parse_workflow_run_args(args) {
+    let mut parsed = match parse_workflow_run_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("{msg}");
@@ -1285,6 +1285,10 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
+
+    if parsed.selected_jobs.is_none() {
+        parsed.selected_jobs = plan.default_job_selection();
+    }
 
     let selection_errors: Vec<String> = match parsed.selected_jobs.as_deref() {
         Some(selected) => {
@@ -2099,7 +2103,16 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
         }
     };
 
-    if !plan.launchable {
+    let selected_jobs = plan.default_job_selection();
+    let launchable = match &selected_jobs {
+        Some(ids) => plan
+            .jobs
+            .iter()
+            .filter(|j| ids.contains(&j.id))
+            .all(|j| j.launchable),
+        None => plan.launchable,
+    };
+    if !launchable {
         let rendered = if parsed.json {
             match workflow::render::format_plan_json(&plan) {
                 Ok(out) => out,
@@ -2177,7 +2190,7 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
             allow_network_prep: parsed.allow_network,
             limits: parsed.limits.clone(),
             cache_root,
-            selected_jobs: None,
+            selected_jobs: selected_jobs.clone(),
             browser: workflow::browser::BrowserProfileConfig::default(),
             artifacts_dir: None,
             host_registry: isolation::hosts::HostRegistry::default(),
@@ -2238,7 +2251,13 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
                 });
             }
             workflow::events::TriggerMatchOutcome::Matched { detail, .. } => {
-                let jobs = workflow::exec::evaluate_event_job_decisions(&plan, event);
+                let mut jobs = workflow::exec::evaluate_event_job_decisions(&plan, event);
+                if let Some(ids) = &selected_jobs {
+                    for job in jobs.iter_mut().filter(|j| !ids.contains(&j.job_id)) {
+                        job.will_run = false;
+                        job.reason = "stays on GitHub".to_owned();
+                    }
+                }
                 let run = exec_ctx.as_ref().map(|(options, step_runner, _lock)| {
                     workflow::exec::execute_workflow_plan_for_event(
                         &plan,

@@ -62,6 +62,30 @@ pub struct WorkflowPlan {
     pub jobs: Vec<JobPlan>,
     pub diagnostics: Vec<Diagnostic>,
     pub launchable: bool,
+    /// Jobs the committed workflow has moved off GitHub. Empty means nothing was moved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_local: Vec<String>,
+}
+
+impl WorkflowPlan {
+    /// Once a workflow has moved jobs, only those run here. GitHub still runs the rest.
+    pub fn default_job_selection(&self) -> Option<Vec<String>> {
+        if self.routed_local.is_empty() {
+            return None;
+        }
+        Some(
+            self.jobs
+                .iter()
+                .filter(|j| {
+                    self.routed_local.contains(&j.id)
+                        || j.template_job_id
+                            .as_ref()
+                            .is_some_and(|t| self.routed_local.contains(t))
+                })
+                .map(|j| j.id.clone())
+                .collect(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +365,9 @@ pub fn plan_workflow_yaml(source: WorkflowSource, yaml: &str) -> WorkflowPlan {
 
 pub fn plan_from_snapshot(req: &snapshot::SnapshotRequest) -> Result<WorkflowPlan, String> {
     let loaded = snapshot::load_workflow(req)?;
-    let mut plan = plan_workflow_yaml(loaded.source, &loaded.content);
+    let (yaml, routed_local) = migration::local_view(&loaded.content);
+    let mut plan = plan_workflow_yaml(loaded.source, &yaml);
     plan.sha256 = loaded.sha256;
+    plan.routed_local = routed_local;
     Ok(plan)
 }
