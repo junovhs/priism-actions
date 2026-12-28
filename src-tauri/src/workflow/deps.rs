@@ -1,8 +1,6 @@
 //! OS-independent dependency extraction, lockfile validation, and read-only
 //! manifest loading for workflow jobs. Executes zero project code or shells.
 
-#![allow(dead_code)] // Consumed by ISS-16 Task 2 (isolation) and Task 3 (CLI).
-
 use super::snapshot::{
     validate_revision, validate_workflow_path, SnapshotRequest, MAX_ARCHIVE_EXPANDED_BYTES,
 };
@@ -161,6 +159,7 @@ pub fn extract_job_dependencies(
 /// Extracts and validates pip requirement tokens from shell command strings without
 /// executing any shell. Rejects unsafe flags, editable installs, local paths, VCS URLs,
 /// shell substitutions, and custom index URLs.
+#[allow(dead_code)] // Public helper used by unit tests and deferred ISS-17 callers.
 pub fn extract_pip_requirements(commands: &[String]) -> Result<Vec<String>, String> {
     Ok(extract_pip_tokens(commands)?.requirements)
 }
@@ -207,8 +206,24 @@ pub fn validate_npm_lockfile(lockfile_json: &str) -> Result<(u64, usize), String
         }
         package_count += 1;
 
-        let resolved = entry_obj.get("resolved").and_then(Value::as_str);
-        let integrity = entry_obj.get("integrity").and_then(Value::as_str);
+        let resolved = match entry_obj.get("resolved") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(format!(
+                    "Package '{name}' 'resolved' field must be a string."
+                ));
+            }
+            None => None,
+        };
+        let integrity = match entry_obj.get("integrity") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(format!(
+                    "Package '{name}' 'integrity' field must be a string."
+                ));
+            }
+            None => None,
+        };
         let bundled = entry_obj.get("inBundle").and_then(Value::as_bool) == Some(true)
             || entry_obj.get("bundled").and_then(Value::as_bool) == Some(true);
 
@@ -316,10 +331,11 @@ fn is_valid_sha512_integrity(digest: &str) -> bool {
     let Some(encoded) = digest.strip_prefix("sha512-") else {
         return false;
     };
-    !encoded.is_empty()
-        && encoded
+    encoded.len() == 88
+        && encoded.ends_with("==")
+        && encoded[..86]
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 struct ExtractedPip {
@@ -1094,7 +1110,7 @@ mod tests {
     "node_modules/tiny": {
       "version": "1.2.3",
       "resolved": "https://registry.npmjs.org/tiny/-/tiny-1.2.3.tgz",
-      "integrity": "sha512-abcdefghijklmnopqrstuvwxyz0123456789+/"
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA=="
     }
   }
 }"#
@@ -1109,7 +1125,7 @@ mod tests {
     "node_modules/alpha": {
       "version": "2.0.0",
       "resolved": "https://registry.npmjs.org/alpha/-/alpha-2.0.0.tgz",
-      "integrity": "sha512-0123456789abcdef=="
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
     }
   }
 }"#
@@ -1190,6 +1206,42 @@ mod tests {
   }
 }"#;
         assert!(validate_npm_lockfile(missing_integrity).is_err());
+
+        // Malformed sha512 integrity (short / missing padding)
+        let short_integrity = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/short": {
+      "resolved": "https://registry.npmjs.org/short/-/short-1.0.0.tgz",
+      "integrity": "sha512-invalid"
+    }
+  }
+}"#;
+        assert!(validate_npm_lockfile(short_integrity).is_err());
+
+        // Non-string integrity
+        let non_string_integrity = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/badtype": {
+      "resolved": "https://registry.npmjs.org/badtype/-/badtype-1.0.0.tgz",
+      "integrity": 12345
+    }
+  }
+}"#;
+        assert!(validate_npm_lockfile(non_string_integrity).is_err());
+
+        // Non-string resolved
+        let non_string_resolved = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "node_modules/badresolved": {
+      "resolved": true,
+      "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+    }
+  }
+}"#;
+        assert!(validate_npm_lockfile(non_string_resolved).is_err());
     }
 
     #[test]

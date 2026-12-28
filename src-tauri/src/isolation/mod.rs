@@ -1,7 +1,5 @@
 //! OS-independent isolation orchestration, per-job cache layout, and backend trait.
 
-#![allow(dead_code)] // Consumed by ISS-16 Task 3 (CLI --workflow-prep).
-
 use crate::workflow::deps::{self, JobDependencyPlan, NpmManifests, NpmPrepSpec, PipPrepSpec};
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::sha256_hex;

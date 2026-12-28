@@ -1,7 +1,5 @@
 //! OS-independent resource limits for isolated workflow execution and dependency prep.
 
-#![allow(dead_code)] // Consumed by ISS-16 Task 2 (isolation) and Task 3 (runner/CLI).
-
 use serde::{Deserialize, Serialize};
 
 pub const MIN_CPU_CORES: u32 = 1;
@@ -24,6 +22,7 @@ pub struct ResourceLimits {
 impl ResourceLimits {
     /// Maps legacy Priism Runner resource levels (0, 1, 2) to concrete limits.
     /// Higher indices are clamped to level 2.
+    #[allow(dead_code)] // Legacy runner level mapping; wired in ISS-17.
     pub fn from_level(level: usize) -> Self {
         let cores = [1u32, 2, 4][level.min(2)];
         Self {

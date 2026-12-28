@@ -1,7 +1,5 @@
 //! OS-independent toolchain version parsing and host tool discovery for Python and Node.
 
-#![allow(dead_code)] // Consumed by ISS-16 Task 2 (isolation) and Task 3 (CLI).
-
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -124,11 +122,13 @@ pub struct HostToolResolver {
 }
 
 impl HostToolResolver {
+    #[allow(dead_code)] // Convenience constructor alongside Default; wired in ISS-17.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Creates a resolver with explicit directory overrides (checked before env/host roots).
+    #[allow(dead_code)] // Used by unit tests and deferred ISS-17 callers.
     pub fn with_overrides(extra_python_dirs: Vec<PathBuf>, extra_node_dirs: Vec<PathBuf>) -> Self {
         Self {
             extra_python_dirs,
