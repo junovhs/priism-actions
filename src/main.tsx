@@ -25,14 +25,67 @@ type Trust =
 type Preview = { identity: string; projects: Repo[] };
 type Selection = { session: string; repo: Repo; queued: number };
 type Item = { repo: Repo; queued: number; retry: number };
+type StepStatus = "passed" | "failed" | "skipped" | "runner_error";
+type JobStatus = "passed" | "failed" | "skipped" | "runner_error";
+type FailureKind = "project" | "runner";
+type ResolvedToolSummary = {
+  kind: string;
+  requested: string;
+  resolved_version: string;
+};
+type StepRunResult = {
+  index: number;
+  id?: string | null;
+  name?: string | null;
+  kind: string;
+  command?: string | null;
+  working_directory?: string | null;
+  status: StepStatus;
+  exit_code?: number | null;
+  failure_kind?: FailureKind | null;
+  elapsed_ms: number;
+  output: string;
+  truncated: boolean;
+};
+type JobRunResult = {
+  job_id: string;
+  job_name?: string | null;
+  status: JobStatus;
+  failure_kind?: FailureKind | null;
+  elapsed_ms: number;
+  resolved_tools: ResolvedToolSummary[];
+  steps: StepRunResult[];
+};
+type WorkflowRunResult = {
+  schema_version: number;
+  workflow_name?: string | null;
+  workflow_path: string;
+  workflow_sha256: string;
+  revision: string;
+  passed: boolean;
+  failure_kind?: FailureKind | null;
+  elapsed_ms: number;
+  jobs: JobRunResult[];
+};
 type Run = {
   name: string;
   sha: string;
-  stage?: "source" | "tests" | "script" | "adapter" | "setup" | "unknown" | "skipped" | "cancelled" | "interrupted";
+  stage?:
+    | "source"
+    | "tests"
+    | "script"
+    | "workflow"
+    | "adapter"
+    | "setup"
+    | "unknown"
+    | "skipped"
+    | "cancelled"
+    | "interrupted";
   passed: boolean;
   log: string;
   time: number;
   platform: string;
+  workflow?: WorkflowRunResult;
 };
 type Status = {
   config: { scope: string; level: number; trust: Trust; identity: string };
@@ -53,7 +106,7 @@ type Status = {
     running?: Item;
   };
 };
-function stageSummary({ stage, passed }: Run) {
+function stageSummary({ stage, passed, workflow }: Run) {
   const outcome = passed ? "passed" : "failed";
   switch (stage) {
     case "skipped":
@@ -68,6 +121,17 @@ function stageSummary({ stage, passed }: Run) {
         : "Tests failed · Build and deployment blocked";
     case "script":
       return `Project script ${outcome} · Individual stages unknown`;
+    case "workflow": {
+      if (!workflow) return `Workflow ${outcome}`;
+      const jobsPassed = workflow.jobs.filter((j) => j.status === "passed").length;
+      const stepsSkipped = workflow.jobs.reduce(
+        (sum, j) => sum + j.steps.filter((s) => s.status === "skipped").length,
+        0,
+      );
+      const skippedText = stepsSkipped > 0 ? ` · ${stepsSkipped} skipped` : "";
+      const runnerText = workflow.failure_kind === "runner" ? " · Runner error" : "";
+      return `Workflow ${outcome} · ${jobsPassed}/${workflow.jobs.length} jobs passed${skippedText}${runnerText}`;
+    }
     case "adapter":
       return `Windows adapter ${outcome} · Individual stages unknown`;
     case "interrupted":
@@ -587,6 +651,51 @@ function App() {
               <small>{clock(r.time)}</small>
               <ChevronDown size={15} />
             </summary>
+            {r.workflow && (
+              <div className="output">
+                {r.workflow.jobs.map((job) => (
+                  <div key={job.job_id} style={{ marginBottom: "0.65rem" }}>
+                    <div className="row">
+                      <span className={job.status === "passed" ? "ok" : "bad"}>
+                        {job.status === "passed" ? <Check size={14} /> : <AlertCircle size={14} />}
+                      </span>
+                      <div>
+                        <b>
+                          {job.job_name && job.job_name !== job.job_id
+                            ? `${job.job_id} (${job.job_name})`
+                            : job.job_id}
+                        </b>
+                        <small>
+                          {job.status}
+                          {job.failure_kind ? ` · ${job.failure_kind}` : ""} · {job.elapsed_ms} ms
+                        </small>
+                      </div>
+                    </div>
+                    {job.steps.map((step) => {
+                      const label =
+                        step.name?.trim() ||
+                        step.command?.split("\n")[0]?.trim() ||
+                        step.kind;
+                      return (
+                        <div
+                          key={step.index}
+                          className="row"
+                          style={{ paddingLeft: "1.25rem", opacity: step.status === "skipped" ? 0.65 : 1 }}
+                        >
+                          <small className="mono">
+                            {step.index + 1}. [{step.status}] {label}
+                            {step.exit_code !== null && step.exit_code !== undefined
+                              ? ` · exit ${step.exit_code}`
+                              : ""}
+                            {step.status === "skipped" ? " · not run" : ` · ${step.elapsed_ms} ms`}
+                          </small>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
             <pre>{r.log || "No output."}</pre>
           </details>
         ))}

@@ -1,0 +1,1254 @@
+//! Linux per-step workflow executor using read-only pinned snapshots,
+//! disposable job workspaces, ISS-16 isolated dependency caches, and
+//! offline `systemd-run --user` + `/usr/bin/bwrap` sandboxes.
+
+use super::{
+    default_backend, ensure_private_dir, prepare_workflow_jobs, JobCacheLayout, JobPrepStatus,
+    PrepPolicy,
+};
+use crate::workflow::exec::{
+    truncate_output_tail, ExecOptions, FailureKind, JobSession, ResolvedToolSummary, StepOutcome,
+    StepRunner, StepStatus, MAX_STEP_OUTPUT_BYTES,
+};
+use crate::workflow::limits::ResourceLimits;
+use crate::workflow::snapshot::{SnapshotRequest, MAX_ARCHIVE_EXPANDED_BYTES};
+use crate::workflow::toolchain::{HostToolResolver, ResolvedTool, ToolKind, ToolResolver};
+use crate::workflow::{JobPlan, StepKind, StepPlan, ToolSetupSpec, WorkflowPlan};
+use flate2::read::GzDecoder;
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tar::{Archive, EntryType};
+use tempfile::TempDir;
+
+const PYTHON_MOUNT: &str = "/opt/priism/python";
+const NODE_MOUNT: &str = "/opt/priism/node";
+
+const RESERVED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "PIP_CONFIG_FILE",
+    "PIP_NO_INDEX",
+    "PIP_FIND_LINKS",
+    "PIP_CACHE_DIR",
+    "PIP_NO_INPUT",
+    "PIP_DISABLE_PIP_VERSION_CHECK",
+    "PYTHONNOUSERSITE",
+    "VIRTUAL_ENV",
+    "npm_config_offline",
+    "npm_config_cache",
+    "npm_config_userconfig",
+    "npm_config_globalconfig",
+    "npm_config_audit",
+    "npm_config_fund",
+    "npm_config_update_notifier",
+];
+
+pub struct LinuxStepRunner;
+
+impl StepRunner for LinuxStepRunner {
+    fn open_job(
+        &self,
+        plan: &WorkflowPlan,
+        job: &JobPlan,
+        req: &SnapshotRequest,
+        scope: &str,
+        effective_limits: &ResourceLimits,
+        options: &ExecOptions,
+    ) -> Result<Box<dyn JobSession>, String> {
+        let job_tmp = tempfile::Builder::new()
+            .prefix("priism-job-")
+            .tempdir()
+            .map_err(|e| format!("Failed to create disposable job temp dir: {e}"))?;
+        let work_dir = job_tmp.path().join("work");
+        let venv_dir = job_tmp.path().join("venv");
+        let hosts_file = job_tmp.path().join("hosts");
+        ensure_private_dir(&work_dir)?;
+        ensure_private_dir(&venv_dir)?;
+        fs::write(&hosts_file, "127.0.0.1 localhost\n::1 localhost\n")
+            .map_err(|e| format!("Failed to write synthetic /etc/hosts: {e}"))?;
+
+        materialize_snapshot(req, &work_dir)?;
+
+        let resolver = HostToolResolver::new();
+        let backend = default_backend();
+        let prep_policy = PrepPolicy {
+            allow_network_fetch: options.allow_network_prep,
+            limits: effective_limits.clone(),
+            cache_root: options.cache_root.clone(),
+        };
+
+        let prep_report = prepare_workflow_jobs(
+            plan,
+            req,
+            scope,
+            Some(&job.id),
+            &prep_policy,
+            &resolver,
+            backend.as_ref(),
+        )?;
+
+        let job_prep = prep_report.jobs.into_iter().find(|r| r.job_id == job.id);
+
+        if let Some(ref report) = job_prep {
+            if report.status == JobPrepStatus::Failed {
+                return Err(format!(
+                    "Dependency preparation failed for job '{}':\n{}",
+                    job.id,
+                    report.errors.join("\n")
+                ));
+            }
+        }
+
+        let cache = JobCacheLayout::for_job(&options.cache_root, scope, &job.id)?;
+
+        let mut python_tool: Option<ResolvedTool> = None;
+        let mut node_tool: Option<ResolvedTool> = None;
+        let mut resolved_tools = Vec::new();
+
+        for setup in &job.tool_setups {
+            match setup {
+                ToolSetupSpec::Python(spec) if python_tool.is_none() => {
+                    let tool = resolver.resolve(ToolKind::Python, &spec.python_version)?;
+                    resolved_tools.push(ResolvedToolSummary {
+                        kind: ToolKind::Python,
+                        requested: tool.requested.clone(),
+                        resolved_version: tool.resolved_version.clone(),
+                    });
+                    python_tool = Some(tool);
+                }
+                ToolSetupSpec::Node(spec) if node_tool.is_none() => {
+                    let tool = resolver.resolve(ToolKind::Node, &spec.node_version)?;
+                    resolved_tools.push(ResolvedToolSummary {
+                        kind: ToolKind::Node,
+                        requested: tool.requested.clone(),
+                        resolved_version: tool.resolved_version.clone(),
+                    });
+                    node_tool = Some(tool);
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Box::new(LinuxJobSession {
+            _job_tmp: job_tmp,
+            work_dir,
+            venv_dir,
+            hosts_file,
+            cache,
+            limits: effective_limits.clone(),
+            python_tool,
+            node_tool,
+            resolved_tools,
+            venv_ready: false,
+        }))
+    }
+}
+
+struct LinuxJobSession {
+    _job_tmp: TempDir,
+    work_dir: PathBuf,
+    venv_dir: PathBuf,
+    hosts_file: PathBuf,
+    cache: JobCacheLayout,
+    limits: ResourceLimits,
+    python_tool: Option<ResolvedTool>,
+    node_tool: Option<ResolvedTool>,
+    resolved_tools: Vec<ResolvedToolSummary>,
+    venv_ready: bool,
+}
+
+impl JobSession for LinuxJobSession {
+    fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
+        self.resolved_tools.clone()
+    }
+
+    fn run_step(
+        &mut self,
+        job: &JobPlan,
+        step: &StepPlan,
+        remaining_timeout_secs: u64,
+    ) -> StepOutcome {
+        match &step.kind {
+            StepKind::Checkout(_) => StepOutcome {
+                status: StepStatus::Passed,
+                exit_code: Some(0),
+                failure_kind: None,
+                elapsed_ms: 0,
+                output: "Materialized pinned snapshot into disposable /work.".to_owned(),
+                truncated: false,
+            },
+            StepKind::SetupPython(_) => self.run_setup_python(remaining_timeout_secs),
+            StepKind::SetupNode(_) => self.run_setup_node(),
+            StepKind::Run(run_spec) => {
+                self.run_shell_step(job, step, run_spec, remaining_timeout_secs)
+            }
+            StepKind::UnsupportedAction { uses, .. } => StepOutcome {
+                status: StepStatus::RunnerError,
+                exit_code: None,
+                failure_kind: Some(FailureKind::Runner),
+                elapsed_ms: 0,
+                output: format!("Unsupported action '{uses}'."),
+                truncated: false,
+            },
+        }
+    }
+}
+
+impl LinuxJobSession {
+    fn run_setup_python(&mut self, remaining_timeout_secs: u64) -> StepOutcome {
+        let Some(tool) = self.python_tool.clone() else {
+            return runner_error("Python tool was not resolved for setup-python step.");
+        };
+
+        let start = Instant::now();
+        let (tool_mount, tool_exe, tool_bin_dir) = sandbox_tool_paths(&tool, PYTHON_MOUNT);
+        let path_env = format!("{tool_bin_dir}:/usr/bin:/bin");
+        let step_limits = self.step_limits(remaining_timeout_secs);
+
+        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file);
+        if !tool.is_system_usr {
+            cmd.arg("--ro-bind").arg(&tool.root_dir).arg(tool_mount);
+        }
+        cmd.arg("--bind")
+            .arg(&self.venv_dir)
+            .arg("/venv")
+            .args([
+                "--setenv",
+                "PYTHONNOUSERSITE",
+                "1",
+                "--chdir",
+                "/tmp",
+                "/bin/sh",
+                "-ec",
+                "mkdir -p /tmp/home /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data && exec \"$1\" -m venv /venv",
+                "priism-setup-python",
+                &tool_exe,
+            ]);
+
+        let res = run_step_command(cmd, step_limits.timeout_secs, start);
+        if res.status == StepStatus::Passed {
+            self.venv_ready = true;
+            let version_line = format!(
+                "Python {} virtual environment ready at /venv.",
+                tool.resolved_version
+            );
+            let output = if res.output.trim().is_empty() {
+                version_line
+            } else {
+                format!("{version_line}\n{}", res.output)
+            };
+            return StepOutcome { output, ..res };
+        }
+        StepOutcome {
+            status: StepStatus::RunnerError,
+            failure_kind: Some(FailureKind::Runner),
+            ..res
+        }
+    }
+
+    fn run_setup_node(&self) -> StepOutcome {
+        let Some(tool) = &self.node_tool else {
+            return runner_error("Node tool was not resolved for setup-node step.");
+        };
+        StepOutcome {
+            status: StepStatus::Passed,
+            exit_code: Some(0),
+            failure_kind: None,
+            elapsed_ms: 0,
+            output: format!(
+                "Node {} mounted read-only at {NODE_MOUNT} with offline npm cache.",
+                tool.resolved_version
+            ),
+            truncated: false,
+        }
+    }
+
+    fn run_shell_step(
+        &self,
+        job: &JobPlan,
+        step: &StepPlan,
+        run_spec: &crate::workflow::RunSpec,
+        remaining_timeout_secs: u64,
+    ) -> StepOutcome {
+        let start = Instant::now();
+        let rel_wd = match validate_working_dir(&run_spec.working_directory) {
+            Ok(w) => w,
+            Err(err) => return runner_error(err),
+        };
+        let host_wd = if rel_wd == "." {
+            self.work_dir.clone()
+        } else {
+            self.work_dir.join(&rel_wd)
+        };
+        if !host_wd.is_dir() {
+            return runner_error(format!(
+                "Working directory '{}' does not exist in checked-out snapshot.",
+                run_spec.working_directory
+            ));
+        }
+
+        let mut path_parts: Vec<String> = Vec::new();
+        if self.venv_ready {
+            path_parts.push("/venv/bin".to_owned());
+        }
+        if let Some(ref py) = self.python_tool {
+            let (_, _, bin_dir) = sandbox_tool_paths(py, PYTHON_MOUNT);
+            path_parts.push(bin_dir);
+        }
+        if let Some(ref node) = self.node_tool {
+            let (_, _, bin_dir) = sandbox_tool_paths(node, NODE_MOUNT);
+            path_parts.push(bin_dir);
+        }
+        path_parts.push("/usr/bin:/bin".to_owned());
+        let path_env = path_parts.join(":");
+
+        let step_limits = self.step_limits(remaining_timeout_secs);
+        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file);
+
+        // Apply job env then step env, refusing overrides of isolation-critical vars.
+        for (k, v) in job.env.iter().chain(step.env.iter()) {
+            if !RESERVED_ENV_KEYS.contains(&k.as_str()) {
+                cmd.args(["--setenv", k, v]);
+            }
+        }
+
+        cmd.args(["--setenv", "CI", "true"]);
+        cmd.args(["--setenv", "GITHUB_WORKSPACE", "/work"]);
+
+        if let Some(ref py) = self.python_tool {
+            if !py.is_system_usr {
+                cmd.arg("--ro-bind").arg(&py.root_dir).arg(PYTHON_MOUNT);
+            }
+            cmd.arg("--ro-bind")
+                .arg(&self.cache.pip_wheelhouse)
+                .arg("/cache/wheelhouse");
+            cmd.arg("--ro-bind")
+                .arg(&self.cache.pip_http)
+                .arg("/cache/http");
+            cmd.args([
+                "--setenv",
+                "PYTHONNOUSERSITE",
+                "1",
+                "--setenv",
+                "PIP_CONFIG_FILE",
+                "/dev/null",
+                "--setenv",
+                "PIP_DISABLE_PIP_VERSION_CHECK",
+                "1",
+                "--setenv",
+                "PIP_NO_INPUT",
+                "1",
+                "--setenv",
+                "PIP_NO_INDEX",
+                "1",
+                "--setenv",
+                "PIP_FIND_LINKS",
+                "/cache/wheelhouse",
+                "--setenv",
+                "PIP_CACHE_DIR",
+                "/tmp/pip-cache",
+            ]);
+            if self.venv_ready {
+                cmd.args(["--setenv", "VIRTUAL_ENV", "/venv"]);
+            }
+        }
+
+        if let Some(ref node) = self.node_tool {
+            if !node.is_system_usr {
+                cmd.arg("--ro-bind").arg(&node.root_dir).arg(NODE_MOUNT);
+            }
+            cmd.arg("--ro-bind")
+                .arg(&self.cache.npm_cache)
+                .arg("/cache/npm");
+            cmd.args([
+                "--setenv",
+                "npm_config_offline",
+                "true",
+                "--setenv",
+                "npm_config_cache",
+                "/cache/npm",
+                "--setenv",
+                "npm_config_userconfig",
+                "/tmp/home/.npmrc",
+                "--setenv",
+                "npm_config_globalconfig",
+                "/tmp/npm-global-rc",
+                "--setenv",
+                "npm_config_audit",
+                "false",
+                "--setenv",
+                "npm_config_fund",
+                "false",
+                "--setenv",
+                "npm_config_update_notifier",
+                "false",
+            ]);
+        }
+
+        cmd.arg("--bind").arg(&self.work_dir).arg("/work");
+        if self.venv_ready {
+            cmd.arg("--bind").arg(&self.venv_dir).arg("/venv");
+        }
+
+        let chdir = if rel_wd == "." {
+            "/work".to_owned()
+        } else {
+            format!("/work/{rel_wd}")
+        };
+        cmd.args(["--chdir", &chdir]);
+
+        let use_sh = run_spec.shell.trim() == "sh";
+        if use_sh {
+            cmd.args([
+                "/bin/sh",
+                "-ec",
+                "mkdir -p /tmp/home /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data /tmp/pip-cache && exec /bin/sh -ec \"$1\"",
+                "priism-step",
+                &run_spec.command,
+            ]);
+        } else {
+            cmd.args([
+                "/bin/sh",
+                "-ec",
+                "mkdir -p /tmp/home /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data /tmp/pip-cache && exec /usr/bin/env bash -eo pipefail -c \"$1\"",
+                "priism-step",
+                &run_spec.command,
+            ]);
+        }
+
+        run_step_command(cmd, step_limits.timeout_secs, start)
+    }
+
+    fn step_limits(&self, remaining_timeout_secs: u64) -> ResourceLimits {
+        ResourceLimits {
+            cpu_cores: self.limits.cpu_cores,
+            memory_mib: self.limits.memory_mib,
+            timeout_secs: remaining_timeout_secs.max(1).min(self.limits.timeout_secs),
+            tasks_max: self.limits.tasks_max,
+        }
+    }
+}
+
+fn runner_error(message: impl Into<String>) -> StepOutcome {
+    let msg = message.into();
+    let (output, truncated) = truncate_output_tail(msg.as_bytes(), MAX_STEP_OUTPUT_BYTES);
+    StepOutcome {
+        status: StepStatus::RunnerError,
+        exit_code: None,
+        failure_kind: Some(FailureKind::Runner),
+        elapsed_ms: 0,
+        output,
+        truncated,
+    }
+}
+
+fn sandbox_tool_paths(
+    tool: &ResolvedTool,
+    mount_point: &'static str,
+) -> (&'static str, String, String) {
+    let base = if tool.is_system_usr {
+        "/usr"
+    } else {
+        mount_point
+    };
+    let exe = Path::new(base).join(&tool.executable_rel);
+    let bin_dir = exe
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/usr/bin".to_owned());
+    (base, exe.to_string_lossy().into_owned(), bin_dir)
+}
+
+fn build_offline_sandbox_cmd(
+    limits: &ResourceLimits,
+    path_env: &str,
+    hosts_file: &Path,
+) -> Command {
+    let mut cmd = Command::new("systemd-run");
+    if std::env::args().nth(1).as_deref() == Some("--worker") {
+        cmd.args(["-p", "PartOf=priism-actions.service"]);
+    }
+    cmd.args([
+        "--user",
+        "--pipe",
+        "--wait",
+        "--quiet",
+        "--collect",
+        "-p",
+        &format!("RuntimeMaxSec={}", limits.timeout_secs),
+        "-p",
+        &format!("TasksMax={}", limits.tasks_max),
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        &format!("CPUQuota={}00%", limits.cpu_cores),
+        "-p",
+        &format!("MemoryMax={}M", limits.memory_mib),
+        "/usr/bin/bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        path_env,
+        "--setenv",
+        "HOME",
+        "/tmp/home",
+        "--setenv",
+        "TMPDIR",
+        "/tmp",
+        "--setenv",
+        "XDG_CACHE_HOME",
+        "/tmp/xdg-cache",
+        "--setenv",
+        "XDG_CONFIG_HOME",
+        "/tmp/xdg-config",
+        "--setenv",
+        "XDG_DATA_HOME",
+        "/tmp/xdg-data",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    cmd.arg("--ro-bind").arg(hosts_file).arg("/etc/hosts");
+    cmd
+}
+
+struct TailBuffer {
+    cap: usize,
+    data: VecDeque<u8>,
+    omitted: usize,
+}
+
+impl TailBuffer {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            data: VecDeque::with_capacity(cap.min(MAX_STEP_OUTPUT_BYTES)),
+            omitted: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.data.len() == self.cap {
+                self.data.pop_front();
+                self.omitted = self.omitted.saturating_add(1);
+            }
+            self.data.push_back(b);
+        }
+    }
+
+    fn finish(self) -> (String, bool) {
+        if self.omitted == 0 {
+            let raw: Vec<u8> = self.data.into_iter().collect();
+            return (String::from_utf8_lossy(&raw).into_owned(), false);
+        }
+        let raw: Vec<u8> = self.data.into_iter().collect();
+        let marker_guess = format!(
+            "[output truncated: omitted {} leading bytes]\n",
+            self.omitted
+        );
+        let marker_len = marker_guess.len();
+        if self.cap <= marker_len {
+            let slice = &raw[raw.len().saturating_sub(self.cap)..];
+            return (String::from_utf8_lossy(slice).into_owned(), true);
+        }
+        let keep = self.cap - marker_len;
+        let mut start = raw.len().saturating_sub(keep);
+        while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+        let total_omitted = self.omitted.saturating_add(start);
+        let marker = format!("[output truncated: omitted {total_omitted} leading bytes]\n");
+        let mut out = String::with_capacity(marker.len() + (raw.len() - start));
+        out.push_str(&marker);
+        out.push_str(&String::from_utf8_lossy(&raw[start..]));
+        (out, true)
+    }
+}
+
+fn run_step_command(mut cmd: Command, timeout_secs: u64, start: Instant) -> StepOutcome {
+    let mut child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return runner_error(format!("Failed to launch sandbox step: {e}")),
+    };
+
+    let shared = Arc::new(Mutex::new(TailBuffer::new(MAX_STEP_OUTPUT_BYTES)));
+    fn drain<R: Read + Send + 'static>(
+        stream: Option<R>,
+        buf: Arc<Mutex<TailBuffer>>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let Some(mut s) = stream else { return };
+            let mut chunk = [0u8; 4096];
+            loop {
+                match s.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    let out_handle = drain(child.stdout.take(), Arc::clone(&shared));
+    let err_handle = drain(child.stderr.take(), Arc::clone(&shared));
+
+    let wait_res = child.wait();
+    let _ = out_handle.join();
+    let _ = err_handle.join();
+    let elapsed = start.elapsed();
+    let elapsed_ms = elapsed.as_millis() as u64;
+
+    let (output, truncated) = match Arc::try_unwrap(shared) {
+        Ok(mutex) => mutex
+            .into_inner()
+            .map(TailBuffer::finish)
+            .unwrap_or_default(),
+        Err(_) => (String::new(), false),
+    };
+
+    let status = match wait_res {
+        Ok(s) => s,
+        Err(e) => {
+            return StepOutcome {
+                status: StepStatus::RunnerError,
+                exit_code: None,
+                failure_kind: Some(FailureKind::Runner),
+                elapsed_ms,
+                output: format!("Failed waiting for sandbox step: {e}\n{output}"),
+                truncated,
+            };
+        }
+    };
+
+    if status.success() {
+        return StepOutcome {
+            status: StepStatus::Passed,
+            exit_code: Some(0),
+            failure_kind: None,
+            elapsed_ms,
+            output,
+            truncated,
+        };
+    }
+
+    let timed_out = elapsed >= Duration::from_secs(timeout_secs);
+    match status.code() {
+        Some(code) if !timed_out => StepOutcome {
+            status: StepStatus::Failed,
+            exit_code: Some(code),
+            failure_kind: Some(FailureKind::Project),
+            elapsed_ms,
+            output,
+            truncated,
+        },
+        code => {
+            let reason = if timed_out {
+                format!("Step exceeded timeout limit of {timeout_secs}s.")
+            } else {
+                "Step terminated unexpectedly by runner/signal (possible resource limit)."
+                    .to_owned()
+            };
+            let combined = if output.is_empty() {
+                reason
+            } else {
+                format!("{output}\n{reason}")
+            };
+            let (final_out, final_trunc) =
+                truncate_output_tail(combined.as_bytes(), MAX_STEP_OUTPUT_BYTES);
+            StepOutcome {
+                status: StepStatus::RunnerError,
+                exit_code: code,
+                failure_kind: Some(FailureKind::Runner),
+                elapsed_ms,
+                output: final_out,
+                truncated: truncated || final_trunc,
+            }
+        }
+    }
+}
+
+fn validate_working_dir(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw == "." {
+        return Ok(".".to_owned());
+    }
+    if raw.contains('\0') {
+        return Err("Working directory must not contain NUL bytes.".to_owned());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!(
+            "Working directory must be relative to workspace: '{raw}'."
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Working directory must not escape workspace: '{raw}'."
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        Ok(".".to_owned())
+    } else {
+        Ok(clean.to_string_lossy().into_owned())
+    }
+}
+
+fn materialize_snapshot(req: &SnapshotRequest, dest: &Path) -> Result<(), String> {
+    match req {
+        SnapshotRequest::GitCommit {
+            repo_path,
+            revision,
+            ..
+        } => materialize_git_archive(repo_path, revision, dest),
+        SnapshotRequest::Archive { archive_path, .. } => {
+            materialize_tar_gz(Path::new(archive_path), dest)
+        }
+        SnapshotRequest::File { .. } => Err(
+            "Workflow execution requires a pinned git commit or .tar.gz archive snapshot."
+                .to_owned(),
+        ),
+    }
+}
+
+fn materialize_git_archive(repo_path: &str, revision: &str, dest: &Path) -> Result<(), String> {
+    let canonical_repo = fs::canonicalize(repo_path)
+        .map_err(|e| format!("Failed to resolve git repository '{repo_path}': {e}"))?;
+
+    let git_env = |cmd: &mut Command| {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    };
+
+    let run_git = |cwd: &Path, args: &[&str], label: &str| -> Result<Vec<u8>, String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(cwd)
+            .arg("--no-optional-locks")
+            .arg("-c")
+            .arg("core.fsmonitor=false")
+            .arg("-c")
+            .arg("core.hooksPath=/dev/null")
+            .args(args)
+            .stdin(Stdio::null());
+        git_env(&mut cmd);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to launch {label}: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return Err(if detail.is_empty() {
+                format!("{label} failed with status {}", output.status)
+            } else {
+                format!("{label} failed: {detail}")
+            });
+        }
+        Ok(output.stdout)
+    };
+
+    let rev_spec = format!("{revision}^{{commit}}");
+    let sha_bytes = run_git(
+        &canonical_repo,
+        &["rev-parse", "--verify", &rev_spec],
+        "git rev-parse",
+    )?;
+    let sha = String::from_utf8_lossy(&sha_bytes).trim().to_owned();
+    if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Resolved git commit SHA '{sha}' for revision '{revision}' is invalid."
+        ));
+    }
+
+    run_git(dest, &["init", "-q"], "git init")?;
+    let hooks_dir = dest.join(".git/hooks");
+    if hooks_dir.exists() {
+        let _ = fs::remove_dir_all(&hooks_dir);
+    }
+
+    let repo_arg = canonical_repo.to_string_lossy().into_owned();
+    run_git(
+        dest,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--depth=1",
+            "--no-recurse-submodules",
+            "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+            &repo_arg,
+            &sha,
+        ],
+        "git fetch",
+    )?;
+    run_git(
+        dest,
+        &["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+        "git checkout",
+    )?;
+
+    Ok(())
+}
+
+fn materialize_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = File::open(archive_path)
+        .map_err(|e| format!("Failed to open archive '{}': {e}", archive_path.display()))?;
+    let decoder = GzDecoder::new(file);
+    unpack_tar_bounded(decoder, dest, MAX_ARCHIVE_EXPANDED_BYTES)
+}
+
+fn sanitize_archive_rel_path(path: &Path) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Archive entry escapes workspace: '{}'.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+fn validate_relative_link_target(entry_rel: &Path, target: &Path) -> Result<(), String> {
+    if target.is_absolute() {
+        return Err(format!(
+            "Archive link '{}' points to absolute path '{}'.",
+            entry_rel.display(),
+            target.display()
+        ));
+    }
+    let mut depth: isize = entry_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count() as isize
+        })
+        .unwrap_or(0);
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!(
+                        "Archive link '{}' escapes workspace via '{}'.",
+                        entry_rel.display(),
+                        target.display()
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Archive link '{}' has invalid target '{}'.",
+                    entry_rel.display(),
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_tar_bounded(reader: impl Read, dest: &Path, max_bytes: u64) -> Result<(), String> {
+    let mut archive = Archive::new(reader);
+    let mut total_bytes: u64 = 0;
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("Failed to read tar archive entries: {e}"))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("Failed to read tar entry: {e}"))?;
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("Invalid tar entry path: {e}"))?
+            .into_owned();
+        let rel_path = sanitize_archive_rel_path(&raw_path)?;
+        if rel_path.as_os_str().is_empty() {
+            continue;
+        }
+        let entry_type = entry.header().entry_type();
+        let target_path = dest.join(&rel_path);
+
+        match entry_type {
+            EntryType::Directory => {
+                fs::create_dir_all(&target_path).map_err(|e| {
+                    format!(
+                        "Failed to create directory '{}' from archive: {e}",
+                        rel_path.display()
+                    )
+                })?;
+            }
+            EntryType::Regular => {
+                let declared = entry.header().size().unwrap_or(0);
+                if total_bytes.saturating_add(declared) > max_bytes {
+                    return Err(format!(
+                        "Archive expanded size exceeds {max_bytes} byte limit."
+                    ));
+                }
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "Failed to create parent directory for '{}': {e}",
+                            rel_path.display()
+                        )
+                    })?;
+                }
+                let remaining = max_bytes.saturating_sub(total_bytes);
+                let mut out_file = File::create(&target_path).map_err(|e| {
+                    format!(
+                        "Failed to create file '{}' from archive: {e}",
+                        rel_path.display()
+                    )
+                })?;
+                let copied = io::copy(&mut entry.by_ref().take(remaining + 1), &mut out_file)
+                    .map_err(|e| {
+                        format!(
+                            "Failed to extract file '{}' from archive: {e}",
+                            rel_path.display()
+                        )
+                    })?;
+                if copied > remaining {
+                    return Err(format!(
+                        "Archive expanded size exceeds {max_bytes} byte limit."
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(copied);
+
+                #[cfg(unix)]
+                if let Ok(mode) = entry.header().mode() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let safe_mode = mode & 0o777;
+                    let _ =
+                        fs::set_permissions(&target_path, fs::Permissions::from_mode(safe_mode));
+                }
+            }
+            EntryType::Symlink => {
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| format!("Invalid symlink target: {e}"))?
+                    .ok_or_else(|| format!("Symlink '{}' missing target.", rel_path.display()))?;
+                validate_relative_link_target(&rel_path, link_target.as_ref())?;
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "Failed to create parent directory for symlink '{}': {e}",
+                            rel_path.display()
+                        )
+                    })?;
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(link_target.as_ref(), &target_path).map_err(|e| {
+                    format!("Failed to create symlink '{}': {e}", rel_path.display())
+                })?;
+            }
+            EntryType::Link => {
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| format!("Invalid hardlink target: {e}"))?
+                    .ok_or_else(|| format!("Hardlink '{}' missing target.", rel_path.display()))?;
+                let clean_target = sanitize_archive_rel_path(link_target.as_ref())?;
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!(
+                            "Failed to create parent directory for hardlink '{}': {e}",
+                            rel_path.display()
+                        )
+                    })?;
+                }
+                fs::hard_link(dest.join(clean_target), &target_path).map_err(|e| {
+                    format!("Failed to create hardlink '{}': {e}", rel_path.display())
+                })?;
+            }
+            EntryType::GNULongName
+            | EntryType::GNULongLink
+            | EntryType::XHeader
+            | EntryType::XGlobalHeader => {}
+            other => {
+                return Err(format!(
+                    "Archive entry '{}' has disallowed type {:?}.",
+                    rel_path.display(),
+                    other
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::exec::{execute_workflow_plan, JobStatus};
+    use crate::workflow::parser::parse_workflow_yaml;
+    use crate::workflow::WorkflowSource;
+
+    fn create_temp_git_repo(files: &[(&str, &str)]) -> (TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        for (rel, content) in files {
+            let path = dir.path().join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        let sha = run_git(&["rev-parse", "HEAD"]);
+        (dir, sha)
+    }
+
+    #[test]
+    fn multi_step_continuity_job_isolation_offline_and_repo_immutability() {
+        let yaml = r#"
+name: CI
+on: [push]
+jobs:
+  job_a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Write marker and check offline
+        run: |
+          test ! -e /home
+          test ! -e /etc/resolv.conf
+          test "$(wc -l < /proc/net/route)" -le 1
+          test "$(cat hello.txt)" = "from-git"
+          echo "job_a_state" > /work/state.txt
+      - name: Read marker in next step
+        run: |
+          test "$(cat /work/state.txt)" = "job_a_state"
+          echo "CONTINUITY_OK"
+      - name: Intentional project failure
+        run: |
+          echo "FAIL_DETAIL"
+          exit 9
+      - name: Must be skipped
+        run: echo "SHOULD_NOT_RUN"
+  job_b:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Verify isolated workspace
+        run: |
+          test ! -e /work/state.txt
+          test "$(cat hello.txt)" = "from-git"
+          echo "ISOLATED_OK"
+"#;
+        let (repo, sha) = create_temp_git_repo(&[
+            (".github/workflows/ci.yml", yaml),
+            ("hello.txt", "from-git"),
+        ]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 60,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+        };
+
+        let result = execute_workflow_plan(&plan, &req, "test/linux", &opts, &LinuxStepRunner);
+        assert!(!result.passed);
+        assert_eq!(result.failure_kind, Some(FailureKind::Project));
+
+        let job_a = &result.jobs[0];
+        assert_eq!(job_a.status, JobStatus::Failed);
+        assert_eq!(job_a.failure_kind, Some(FailureKind::Project));
+        assert_eq!(job_a.steps[0].status, StepStatus::Passed);
+        assert_eq!(job_a.steps[1].status, StepStatus::Passed);
+        assert_eq!(job_a.steps[2].status, StepStatus::Passed);
+        assert!(job_a.steps[2].output.contains("CONTINUITY_OK"));
+        assert_eq!(job_a.steps[3].status, StepStatus::Failed);
+        assert_eq!(job_a.steps[3].exit_code, Some(9));
+        assert!(job_a.steps[3].output.contains("FAIL_DETAIL"));
+        assert_eq!(job_a.steps[4].status, StepStatus::Skipped);
+        assert_eq!(job_a.steps[4].elapsed_ms, 0);
+
+        let job_b = &result.jobs[1];
+        assert_eq!(job_b.status, JobStatus::Passed);
+        assert!(job_b.steps[1].output.contains("ISOLATED_OK"));
+
+        // Source repo must remain completely clean.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.is_empty(), "source repo was mutated!");
+    }
+
+    #[test]
+    fn python_venv_persists_across_steps_inside_job() {
+        let resolver = HostToolResolver::new();
+        if resolver.resolve(ToolKind::Python, "3.12").is_err() {
+            return;
+        }
+        let yaml = r#"
+name: PyTest
+on: [push]
+jobs:
+  py:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check venv on PATH
+        run: |
+          command -v python3 | grep -q '^/venv/bin/python3$'
+          python3 -c 'import sys; assert sys.prefix == "/venv", sys.prefix; print("VENV_OK")'
+"#;
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 60,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+        };
+
+        let result = execute_workflow_plan(&plan, &req, "test/py-venv", &opts, &LinuxStepRunner);
+        assert!(
+            result.passed,
+            "expected venv workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        assert!(result.jobs[0].steps[2].output.contains("VENV_OK"));
+    }
+
+    #[test]
+    fn tar_unpack_rejects_parent_dir_and_escaping_symlink() {
+        assert!(sanitize_archive_rel_path(Path::new("../escape")).is_err());
+        assert!(sanitize_archive_rel_path(Path::new("/abs/path")).is_err());
+        assert!(
+            validate_relative_link_target(Path::new("a/b"), Path::new("../../etc/passwd")).is_err()
+        );
+        assert!(validate_relative_link_target(Path::new("a/b"), Path::new("../c")).is_ok());
+    }
+
+    #[test]
+    fn tail_buffer_keeps_end_of_output() {
+        let mut tb = TailBuffer::new(100);
+        tb.push(&vec![b'x'; 250]);
+        tb.push(b"END_MARKER");
+        let (out, truncated) = tb.finish();
+        assert!(truncated);
+        assert!(out.len() <= 100);
+        assert!(out.ends_with("END_MARKER"));
+        assert!(out.starts_with("[output truncated:"));
+    }
+}

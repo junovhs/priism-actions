@@ -20,7 +20,7 @@ const HOST: &str = if cfg!(windows) {
 } else {
     "Linux"
 };
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -29,7 +29,10 @@ fn now() -> u64 {
 fn home() -> PathBuf {
     dirs::home_dir().expect("User directory required")
 }
-fn root() -> PathBuf {
+pub(super) fn root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PRIISM_STATE_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir);
+    }
     #[cfg(target_os = "linux")]
     return home().join(".local/state/priism-actions");
     #[cfg(not(target_os = "linux"))]
@@ -50,7 +53,7 @@ pub(super) fn job_slot() -> Result<Option<fs::File>> {
     }
 }
 
-fn save<T: Serialize>(name: &str, obj: &T) -> Result<()> {
+pub(super) fn save<T: Serialize>(name: &str, obj: &T) -> Result<()> {
     replace_file(&root(), name, |file| {
         serde_json::to_writer(file, obj).map_err(|e| e.to_string())
     })
@@ -71,7 +74,7 @@ fn replace_file(
         .map_err(err)?;
     Ok(())
 }
-fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> Result<T> {
+pub(super) fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> Result<T> {
     load_from(&root(), name)
 }
 fn load_from<T: serde::de::DeserializeOwned + Default>(
@@ -95,14 +98,26 @@ pub struct Config {
     identity: String,
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-struct Repo {
-    id: String,
-    name: String,
-    sha: String,
-    private: bool,
+pub(super) struct Repo {
+    pub id: String,
+    pub name: String,
+    pub sha: String,
+    pub private: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LocalSnapshotRef {
+    pub repo_path: String,
+    pub revision: String,
+    pub workflow_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
+    #[serde(default)]
+    pub allow_network_prep: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::workflow::limits::ResourceLimits>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
-struct Item {
+pub(super) struct Item {
     repo: Repo,
     done: String,
     queued: u64,
@@ -111,24 +126,28 @@ struct Item {
     manual: String,
     #[serde(default)]
     approved_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_snapshot: Option<LocalSnapshotRef>,
 }
-#[derive(Default, Serialize, Deserialize)]
-struct Record {
-    name: String,
-    platform: String,
-    sha: String,
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub name: String,
+    pub platform: String,
+    pub sha: String,
     #[serde(default)]
-    stage: Stage,
-    passed: bool,
-    log: String,
-    time: u64,
+    pub stage: Stage,
+    pub passed: bool,
+    pub log: String,
+    pub time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<crate::workflow::exec::WorkflowRunResult>,
 }
 #[derive(Default, Serialize, Deserialize)]
-struct Board {
+pub(super) struct Board {
     identity: String,
     scope: String,
     #[serde(default)]
-    session: String,
+    pub session: String,
     #[serde(default)]
     approval_notice: String,
     items: BTreeMap<String, Item>,
@@ -179,9 +198,99 @@ impl Board {
                 passed: false,
                 log: reason,
                 time,
+                workflow: None,
             },
         );
         self.history.truncate(12);
+    }
+
+    pub(super) fn enqueue_local_snapshot(
+        &mut self,
+        snapshot: LocalSnapshotRef,
+        time: u64,
+    ) -> Result<Repo> {
+        if snapshot.repo_path.trim().is_empty()
+            || snapshot.revision.trim().is_empty()
+            || snapshot.workflow_path.trim().is_empty()
+        {
+            return Err(
+                "Local snapshot requires non-empty repo_path, revision, and workflow_path.".into(),
+            );
+        }
+        if let Some(limits) = &snapshot.limits {
+            limits.validate()?;
+        }
+        let id = format!(
+            "local-{}",
+            &crate::workflow::sha256_hex(
+                format!("{}\0{}", snapshot.repo_path, snapshot.workflow_path).as_bytes()
+            )[..16]
+        );
+        let label = std::path::Path::new(&snapshot.repo_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("snapshot");
+        let repo = Repo {
+            id: id.clone(),
+            name: format!("local:{label}"),
+            sha: snapshot.revision.clone(),
+            private: true,
+        };
+        if let Some(existing) = self.items.get(&id) {
+            if self.is_running(&existing.repo) {
+                return Err("This local snapshot already has a running job.".into());
+            }
+        }
+        let mut item = self.items.remove(&id).unwrap_or_default();
+        if item.repo != repo || item.local_snapshot.as_ref() != Some(&snapshot) {
+            // Approvals are strictly bound to the reviewed revision and snapshot settings.
+            item.manual.clear();
+            item.approved_at = 0;
+            item.retry = 0;
+            item.attempt = 0;
+        }
+        item.repo = repo.clone();
+        item.queued = time.max(1);
+        item.local_snapshot = Some(snapshot);
+        self.items.insert(id, item);
+        Ok(repo)
+    }
+
+    pub(super) fn approve_local_snapshot(
+        &mut self,
+        session: &str,
+        repo: &Repo,
+        approved_at: u64,
+        time: u64,
+    ) -> Result<()> {
+        if self.session.is_empty()
+            || self.session != session
+            || !current_approval(approved_at, time)
+        {
+            return Err("Approval expired. Review the revision again.".into());
+        }
+        if self.is_running(repo) {
+            return Err("This local snapshot already has a running job.".into());
+        }
+        let item = self
+            .items
+            .get_mut(&repo.id)
+            .filter(|item| item.repo == *repo && item.local_snapshot.is_some())
+            .ok_or("Snapshot changed. Review the revision again.")?;
+        if !item.manual.is_empty() {
+            return Err("This project already has an approved queued job.".into());
+        }
+        item.manual = "linux".into();
+        item.approved_at = approved_at;
+        item.retry = 0;
+        item.attempt = 0;
+        if item.queued == 0 {
+            item.queued = time.max(1);
+        }
+        self.approval_notice.clear();
+        self.next = 0;
+        Ok(())
     }
 
     fn cancel(&mut self, request: Request, time: u64) -> Result<()> {
@@ -406,10 +515,10 @@ impl Board {
             row.attempt = 0;
             row.manual.clear();
         }
-        let (stage, passed, log) = match result {
-            Ok(r) => (r.stage, r.passed, r.log),
-            Err(e) if interrupted => (Stage::Interrupted, false, e),
-            Err(e) => (Stage::Setup, false, e),
+        let (stage, passed, log, workflow) = match result {
+            Ok(r) => (r.stage, r.passed, r.log, r.workflow),
+            Err(e) if interrupted => (Stage::Interrupted, false, e, None),
+            Err(e) => (Stage::Setup, false, e, None),
         };
         self.history.insert(
             0,
@@ -421,6 +530,7 @@ impl Board {
                 log,
                 time: t,
                 platform: platform.into(),
+                workflow,
             },
         );
         self.history.truncate(12);
@@ -485,7 +595,7 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
     save("config.json", &config)?;
     service::start(registration)
 }
-fn read_board(config: &Config) -> Result<Board> {
+pub(super) fn read_board(config: &Config) -> Result<Board> {
     let mut board: Board = load("board.json")?;
     if board.identity != config.identity || board.scope != config.scope {
         board = Board {
@@ -572,7 +682,7 @@ fn request(target: Option<Selection>, platform: &str) -> Result<()> {
     save(&format!("request-{id}-{platform}"), &request)
 }
 #[path = "worker.rs"]
-mod worker;
+pub(super) mod worker;
 
 #[tauri::command]
 pub async fn status() -> Result<Value> {
@@ -731,6 +841,7 @@ mod tests {
                 passed: false,
                 log: "test failed".into(),
                 sha: "latest".into(),
+                workflow: None,
             }),
             6,
         );
@@ -984,5 +1095,130 @@ mod tests {
         let decoded: Config = serde_json::from_str(&encoded).unwrap();
         assert!(matches!(decoded.trust, Trust::Safe));
         assert_eq!(decoded.limits, Some(custom_limits));
+    }
+
+    #[test]
+    fn state_dir_env_override_honored_and_empty_falls_back() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("PRIISM_STATE_DIR");
+
+        std::env::remove_var("PRIISM_STATE_DIR");
+        let default_root = root();
+
+        std::env::set_var("PRIISM_STATE_DIR", "");
+        assert_eq!(root(), default_root);
+
+        let override_dir = tempfile::tempdir().unwrap();
+        std::env::set_var("PRIISM_STATE_DIR", override_dir.path());
+        assert_eq!(root(), override_dir.path());
+
+        match prev {
+            Some(v) => std::env::set_var("PRIISM_STATE_DIR", v),
+            None => std::env::remove_var("PRIISM_STATE_DIR"),
+        }
+    }
+
+    #[test]
+    fn legacy_board_without_local_snapshot_or_workflow_deserializes() {
+        let legacy_json = r#"{
+            "identity": "123",
+            "scope": "octo",
+            "items": {
+                "a": {
+                    "repo": {"id": "a", "name": "octo/a", "sha": "abc", "private": false},
+                    "done": "abc",
+                    "queued": 0,
+                    "retry": 0,
+                    "attempt": 0,
+                    "manual": ""
+                }
+            },
+            "history": [{
+                "name": "octo/a",
+                "platform": "Linux",
+                "sha": "abc",
+                "passed": true,
+                "log": "ok",
+                "time": 10
+            }],
+            "last": 10,
+            "error": "",
+            "active": "",
+            "next": 0
+        }"#;
+        let board: Board = serde_json::from_str(legacy_json).unwrap();
+        assert!(board.items["a"].local_snapshot.is_none());
+        assert!(board.history[0].workflow.is_none());
+        assert_eq!(board.history[0].stage, Stage::Unknown);
+
+        // Optional fields are omitted when None for backwards compatibility.
+        let encoded = serde_json::to_value(&board).unwrap();
+        assert!(encoded["items"]["a"].get("local_snapshot").is_none());
+        assert!(encoded["history"][0].get("workflow").is_none());
+
+        // Stage::Workflow serializes as "workflow".
+        let stage_val = serde_json::to_value(Stage::Workflow).unwrap();
+        assert_eq!(stage_val, serde_json::json!("workflow"));
+        assert_eq!(
+            serde_json::from_value::<Stage>(stage_val).unwrap(),
+            Stage::Workflow
+        );
+    }
+
+    #[test]
+    fn local_snapshot_enqueue_and_approval_honor_session_revision_and_expiry() {
+        let mut board = Board {
+            session: "s1".into(),
+            ..Board::default()
+        };
+        let snap = |rev: &str, allow_network_prep: bool| LocalSnapshotRef {
+            repo_path: "/tmp/example-repo".into(),
+            revision: rev.into(),
+            workflow_path: ".github/workflows/ci.yml".into(),
+            cache_dir: None,
+            allow_network_prep,
+            limits: None,
+        };
+
+        let r1 = board
+            .enqueue_local_snapshot(snap("aaa", false), 100)
+            .unwrap();
+        assert!(board.items[&r1.id].manual.is_empty());
+        assert_eq!(board.items[&r1.id].approved_at, 0);
+
+        // Wrong session, future timestamp, expired timestamp, wrong revision rejected.
+        assert!(board
+            .approve_local_snapshot("wrong", &r1, 100, 101)
+            .is_err());
+        assert!(board.approve_local_snapshot("s1", &r1, 200, 101).is_err());
+        assert!(board
+            .approve_local_snapshot("s1", &r1, 100, 100 + APPROVAL_LIFETIME)
+            .is_err());
+        let mut wrong_sha = r1.clone();
+        wrong_sha.sha = "bbb".into();
+        assert!(board
+            .approve_local_snapshot("s1", &wrong_sha, 100, 101)
+            .is_err());
+
+        // Valid approval succeeds and duplicate approval is rejected.
+        board.approve_local_snapshot("s1", &r1, 100, 101).unwrap();
+        assert_eq!(board.items[&r1.id].manual, "linux");
+        assert!(board.approve_local_snapshot("s1", &r1, 102, 103).is_err());
+
+        // Re-enqueueing with a different revision or network setting clears prior approval.
+        let r2 = board
+            .enqueue_local_snapshot(snap("aaa", true), 110)
+            .unwrap();
+        assert!(board.items[&r2.id].manual.is_empty());
+        assert_eq!(board.items[&r2.id].approved_at, 0);
+
+        let r3 = board
+            .enqueue_local_snapshot(snap("bbb", true), 120)
+            .unwrap();
+        board.approve_local_snapshot("s1", &r3, 120, 121).unwrap();
+        assert!(board.expire_approvals(120 + APPROVAL_LIFETIME));
+        assert_eq!(board.history[0].stage, Stage::Skipped);
+        assert!(board.items[&r3.id].manual.is_empty());
     }
 }
