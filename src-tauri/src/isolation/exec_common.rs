@@ -222,14 +222,48 @@ pub(super) fn materialize_snapshot(req: &SnapshotRequest, dest: &Path) -> Result
             revision,
             ..
         } => materialize_git_archive(repo_path, revision, dest),
-        SnapshotRequest::Archive { archive_path, .. } => {
-            materialize_tar_gz(Path::new(archive_path), dest)
+        SnapshotRequest::Archive {
+            archive_path,
+            workflow_path,
+        } => {
+            materialize_tar_gz(Path::new(archive_path), dest)?;
+            lift_archive_root(dest, workflow_path)
         }
         SnapshotRequest::File { .. } => Err(
             "Workflow execution requires a pinned git commit or .tar.gz archive snapshot."
                 .to_owned(),
         ),
     }
+}
+
+/// GitHub's archives hold everything in one `owner-repo-sha` folder. Steps
+/// expect the project itself at the top of the workspace.
+fn lift_archive_root(dest: &Path, workflow_path: &str) -> Result<(), String> {
+    if dest.join(workflow_path).is_file() {
+        return Ok(());
+    }
+    let fail = |e: io::Error| format!("Failed to arrange the source archive: {e}");
+    let entries = fs::read_dir(dest)
+        .and_then(|dir| dir.collect::<io::Result<Vec<_>>>())
+        .map_err(fail)?;
+    let [root] = entries.as_slice() else {
+        return Ok(());
+    };
+    if !root.path().join(workflow_path).is_file() {
+        return Ok(());
+    }
+    // Rename first, in case the project has an entry with the folder's own name.
+    let staged = tempfile::Builder::new()
+        .prefix(".priism-root-")
+        .tempdir_in(dest)
+        .map_err(fail)?;
+    let inner = staged.path().join("source");
+    fs::rename(root.path(), &inner).map_err(fail)?;
+    for entry in fs::read_dir(&inner).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        fs::rename(entry.path(), dest.join(entry.file_name())).map_err(fail)?;
+    }
+    staged.close().map_err(fail)
 }
 
 fn materialize_git_archive(repo_path: &str, revision: &str, dest: &Path) -> Result<(), String> {

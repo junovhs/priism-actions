@@ -368,7 +368,7 @@ impl Board {
         if self.session.is_empty()
             || self.session != request.session
             || !current_approval(request.approved_at, time)
-            || !matches!(request.platform.as_str(), "source" | "linux" | "windows")
+            || !matches!(request.platform.as_str(), "source" | "linux" | "windows" | "workflow")
         {
             return Err("Approval expired. Review the revision again.".into());
         }
@@ -620,8 +620,11 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
             .cloned()
             .unwrap_or_else(|| "Repository not found or inaccessible.".into()));
     }
-    if !cfg!(target_os = "linux") && (!matches!(trust, Trust::Safe) || level != 0) {
+    if cfg!(target_os = "macos") && !matches!(trust, Trust::Safe) {
         return Err("Only built-in source checks are available on this host.".into());
+    }
+    if !cfg!(target_os = "linux") && level != 0 {
+        return Err("Resource levels are only available on Linux.".into());
     }
     trust.validate(&scope, &identity, &scan)?;
     let config = Config {
@@ -678,7 +681,7 @@ pub(crate) fn record_delivery_in_board(
 impl Board {
     fn validate_queue(&self) -> Result<()> {
         let valid_item = |item: &Item| {
-            item.attempt <= 3 && matches!(item.manual.as_str(), "" | "source" | "linux" | "windows")
+            item.attempt <= 3 && matches!(item.manual.as_str(), "" | "source" | "linux" | "windows" | "workflow")
         };
         if self
             .items
@@ -714,12 +717,15 @@ impl Selection {
 fn request(target: Option<Selection>, platform: &str) -> Result<()> {
     if !matches!(
         platform,
-        "source" | "linux" | "windows" | "refresh" | "cancel"
+        "source" | "linux" | "windows" | "workflow" | "refresh" | "cancel"
     ) {
         return Err("Invalid platform".into());
     }
     if platform == "linux" && !cfg!(target_os = "linux") {
         return Err("Use a source check on this host.".into());
+    }
+    if platform == "workflow" && !cfg!(windows) {
+        return Err("Workflow approval is only available on Windows.".into());
     }
     if platform == "windows" && (!cfg!(target_os = "linux") || !windows().is_file()) {
         return Err("Windows adapter missing".into());

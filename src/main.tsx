@@ -246,7 +246,7 @@ function App() {
         identity: preview?.identity ?? "",
       });
       await refresh();
-      if (["linux", "windows", "source"].includes(action))
+      if (["linux", "windows", "workflow", "source"].includes(action))
         say("Requested. The worker will check GitHub before running.");
       if (action === "cancel") say("Cancellation requested.");
       if (action === "refresh")
@@ -264,7 +264,8 @@ function App() {
     }
   }, [notice]);
   const host = state?.host ?? "Linux";
-  const linux = host === "Linux";
+  const linux = host === "Linux",
+    onWindows = host === "Windows";
   const b = state?.board,
     online = !!state?.online;
   const all = Object.values(b?.items || {}).sort(
@@ -343,7 +344,7 @@ function App() {
             </div>
             <div>
               <b>{linux ? `${[1, 2, 4][level]} CPU · ${[1, 2, 4][level]} GiB` : host}</b>
-              <small>{linux ? "Linux limit" : "Source checks"}</small>
+              <small>{linux ? "Linux limit" : onWindows && trust.mode !== "safe" ? "Workflow jobs" : "Source checks"}</small>
             </div>
             <div>
               <b>{state.queued}</b>
@@ -373,7 +374,11 @@ function App() {
             </button>
           </div>
           <p className="help">
-            {trust.mode === "owner"
+            {onWindows && trust.mode === "owner"
+              ? "Every eligible repository can run its Windows jobs here, including new ones."
+              : onWindows && trust.mode === "selected"
+              ? `Windows jobs run here for ${Object.keys(trust.repositories).length} trusted ${Object.keys(trust.repositories).length === 1 ? "repository" : "repositories"}. All others get built-in checks.`
+              : trust.mode === "owner"
               ? "All eligible repositories can run scripts, including new ones."
               : trust.mode === "selected"
                 ? `Automatic scripts enabled for ${Object.keys(trust.repositories).length} selected repositories.`
@@ -405,9 +410,9 @@ function App() {
               projects join automatically.
             </p>
           </section>
-          {linux ? (
+          {linux || onWindows ? (
             <>
-              <section>
+              {linux && <section>
                 <div className="label">
                   <Cpu size={16} />
                   Linux job limits
@@ -425,7 +430,7 @@ function App() {
                     </button>
                   ))}
                 </div>
-              </section>
+              </section>}
               <section>
                 <fieldset className="trust">
                   <legend>Automatic checks</legend>
@@ -445,10 +450,18 @@ function App() {
                 </fieldset>
                 <p className="help">
                   {busy === "preview" ? "Finding repositories…" :
+                    onWindows ? (trust.mode === "safe"
+                      ? "Check source files automatically. Run a project's own jobs only when you approve a commit."
+                      : `${trust.mode === "owner" ? `Every eligible repository under ${scope.trim()}, including public and future ones, runs` : "The repositories you select run"} the Windows jobs in .github/workflows/ci.yml on each new commit. Everything else gets built-in checks.`) :
                     trust.mode === "safe" ? "Check source files automatically. Run project scripts only when you approve a revision." :
                     trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run priism-actions.sh, including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
                     "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
                 </p>
+                {onWindows && trust.mode !== "safe" && (
+                  <div className="err" role="note">
+                    These jobs are not sandboxed. They run as your Windows account and can reach your files and the network. Only trust code from people you trust.
+                  </div>
+                )}
                 {trust.mode === "selected" && preview && (
                   <>
                     <div className="search">
@@ -570,6 +583,15 @@ function App() {
                   >
                     {linux ? "Linux" : "Check source"}
                   </button>
+                  {onWindows && (
+                    <button
+                      className="btn secondary small"
+                      disabled={!!busy || !!queued}
+                      onClick={() => confirm({ session: b?.session ?? "", repo: r, platform: "workflow" })}
+                    >
+                      Run jobs
+                    </button>
+                  )}
                   {state.windows && (
                     <button
                       className="btn secondary small"
@@ -603,6 +625,8 @@ function App() {
               <p className="lede">
                 {approval.platform === "windows"
                   ? "Starts the Windows VM and runs priism-actions.cmd with network access. Only run trusted code. The VM has its own limits."
+                  : approval.platform === "workflow"
+                    ? "Runs the Windows jobs in .github/workflows/ci.yml as your Windows account. They are not sandboxed and can reach your files and the network. Only approve a commit you trust."
                   : approval.platform === "source"
                     ? "Reads the archive and checks JSON files without running project scripts."
                     : "Runs priism-actions.sh if present. Only approve a commit you trust."}

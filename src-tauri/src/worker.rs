@@ -2,12 +2,13 @@ use super::*;
 use crate::workflow::exec::{execute_workflow_plan, format_run_text, ExecOptions, StepRunner};
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(any(test, target_os = "linux", windows))]
 use crate::workflow::snapshot::DEFAULT_WORKFLOW_PATH;
 use std::thread::{self, JoinHandle};
 
-fn is_linux_trusted(item: &Item, config: &Config) -> bool {
-    item.manual == "linux" || (item.manual.is_empty() && config.trust.allows(&item.repo))
+fn runs_project_code(item: &Item, config: &Config) -> bool {
+    matches!(item.manual.as_str(), "linux" | "workflow")
+        || (item.manual.is_empty() && config.trust.allows(&item.repo))
 }
 
 fn execute_workflow_request(
@@ -102,6 +103,87 @@ fn execute_workflow_request(
         log,
         workflow: Some(result),
     })
+}
+
+/// The jobs this computer can finish: Windows jobs that wait for nothing else.
+#[cfg(windows)]
+fn windows_jobs(plan: &crate::workflow::WorkflowPlan) -> Vec<String> {
+    let mut jobs: Vec<&crate::workflow::JobPlan> = plan
+        .jobs
+        .iter()
+        .filter(|job| job.runner.host_os == crate::workflow::HostOs::Windows)
+        .collect();
+    if let Some(moved) = plan.default_job_selection() {
+        jobs.retain(|job| moved.contains(&job.id));
+    }
+    loop {
+        let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+        jobs.retain(|job| job.needs.iter().all(|need| ids.contains(need)));
+        if jobs.len() == ids.len() {
+            return ids;
+        }
+    }
+}
+
+/// Runs a trusted repository's Windows jobs. A repository without any gets the
+/// source check, and the result says why.
+#[cfg(windows)]
+fn run_trusted_windows_archive(
+    item: &Item,
+    config: &Config,
+    archive: &std::path::Path,
+    step_runner: &dyn StepRunner,
+) -> Result<Run> {
+    let source_only = |reason: String| {
+        let checked = crate::source::check(fs::File::open(archive).map_err(err)?);
+        let (passed, log) = match checked {
+            Ok(log) => (true, log),
+            Err(log) => (false, log),
+        };
+        Ok(Run {
+            sha: item.repo.sha.clone(),
+            stage: Stage::Source,
+            passed,
+            log: format!("{reason}\n{log}"),
+            workflow: None,
+        })
+    };
+    let req = SnapshotRequest::Archive {
+        archive_path: archive.to_string_lossy().into_owned(),
+        workflow_path: DEFAULT_WORKFLOW_PATH.to_owned(),
+    };
+    let plan = match crate::workflow::plan_from_snapshot(&req) {
+        Ok(plan) => plan,
+        Err(e) if e.contains("not found in archive") => {
+            return source_only(format!("No {DEFAULT_WORKFLOW_PATH} in this commit."));
+        }
+        Err(e) => return Err(e),
+    };
+    let jobs = windows_jobs(&plan);
+    if plan.launchable && jobs.is_empty() {
+        return source_only(format!(
+            "No job in {DEFAULT_WORKFLOW_PATH} can run on Windows by itself."
+        ));
+    }
+    execute_workflow_request(
+        &req,
+        &item.repo.name,
+        &item.repo.sha,
+        root().join("workflow-cache"),
+        config
+            .limits
+            .clone()
+            .unwrap_or_else(ResourceLimits::workflow_default),
+        false,
+        // The person trusted this repository, or approved this commit, after
+        // being told that its jobs run without a sandbox.
+        true,
+        Some(jobs),
+        crate::workflow::browser::BrowserProfileConfig::default(),
+        None,
+        crate::isolation::hosts::HostRegistry::default(),
+        step_runner,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -208,7 +290,7 @@ fn execute_item_with_runner(
         if item.manual == "windows" {
             return Err("Windows adapter is not supported for local workflow snapshots.".into());
         }
-        if !is_linux_trusted(&item, &config) {
+        if !runs_project_code(&item, &config) {
             return Ok(Run {
                 sha: item.repo.sha,
                 stage: Stage::Skipped,
@@ -263,11 +345,26 @@ fn execute_item_with_runner(
         );
     }
 
-    let script = is_linux_trusted(&item, &config);
+    let script = runs_project_code(&item, &config);
     let guest = (item.manual == "windows").then(windows);
     #[cfg(target_os = "linux")]
     if script && guest.is_none() {
         return run_trusted_linux_tarball(&item, &config, step_runner);
+    }
+    #[cfg(windows)]
+    if script {
+        let tmp = tempfile::tempdir().map_err(err)?;
+        let archive = tmp.path().join("source.tar.gz");
+        github::download(
+            &[&format!(
+                "repos/{}/tarball/{}",
+                item.repo.name, item.repo.sha
+            )],
+            90,
+            128 << 20,
+            fs::File::create(&archive).map_err(err)?,
+        )?;
+        return run_trusted_windows_archive(&item, &config, &archive, step_runner);
     }
     let _ = step_runner;
     run_at(&item.repo.name, &item.repo.sha, config.level, script, guest)
@@ -739,5 +836,69 @@ mod tests {
             inspect_tarball_entries(neither.path()).unwrap(),
             (false, false)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_trusted_commit_runs_its_windows_jobs_from_the_project_folder() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let state_dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(state_dir.path());
+        let archive = state_dir.path().join("source.tar.gz");
+        let pack = |workflow: &str| {
+            let gz = flate2::write::GzEncoder::new(
+                fs::File::create(&archive).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut tar = tar::Builder::new(gz);
+            for (path, data) in [
+                ("o-r-abc/.github/workflows/ci.yml", workflow),
+                ("o-r-abc/hello.txt", "from the project"),
+                // A folder with the same name as the one GitHub adds.
+                ("o-r-abc/o-r-abc/deep.txt", "still here"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, path, data.as_bytes()).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        };
+        let item = Item {
+            repo: Repo {
+                name: "o/r".into(),
+                sha: "a".repeat(40),
+                ..Repo::default()
+            },
+            ..Item::default()
+        };
+        let runner = crate::isolation::default_step_runner();
+        let run = || {
+            run_trusted_windows_archive(&item, &Config::default(), &archive, runner.as_ref())
+                .unwrap()
+        };
+
+        pack("on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n  win:\n    runs-on: windows-latest\n    steps:\n      - uses: actions/checkout@v4\n      - shell: cmd\n        run: |\n          type hello.txt\n          type o-r-abc\\deep.txt\n  after:\n    needs: lin\n    runs-on: windows-latest\n    steps:\n      - run: echo no\n");
+        let result = run();
+        assert!(result.passed, "{}", result.log);
+        assert_eq!(result.stage, Stage::Workflow);
+        assert!(result.log.contains("from the project"), "{}", result.log);
+        assert!(result.log.contains("still here"), "{}", result.log);
+        use crate::workflow::exec::JobStatus::{Passed, Skipped};
+        let status = |id: &str| {
+            let jobs = &result.workflow.as_ref().unwrap().jobs;
+            jobs.iter().find(|j| j.job_id == id).unwrap().status
+        };
+        assert_eq!(
+            [status("lin"), status("win"), status("after")],
+            [Skipped, Passed, Skipped]
+        );
+
+        // Nothing here can run on Windows, so it must not read as a passed workflow.
+        pack("on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n");
+        let result = run();
+        assert_eq!(result.stage, Stage::Source);
+        assert!(result.log.contains("No job in"), "{}", result.log);
     }
 }

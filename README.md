@@ -7,7 +7,8 @@ Use a desktop computer to check the default branches of all the GitHub projects 
 ## Desktop support
 
 - **Linux** uses a systemd user service and Bubblewrap for built-in checks and approved scripts. The optional Windows guest runs through SSH.
-- **Windows 11 and macOS on Apple Silicon** have an experimental source-only path. The Rust worker reads regular files in the downloaded archive and parses JSON without extracting files or running project scripts. It rejects archives that reach 512 MiB expanded and JSON files over 8 MiB. It runs through the current sign-in session. Go online again after signing in. Native installation and recovery still need verification on both platforms.
+- **Windows 11** checks source files, and runs the Windows jobs of repositories you trust. See [Windows jobs on Windows](#windows-jobs-on-windows). Going online also starts the worker each time you sign in, until you pause. Uninstalling keeps your settings in `%LOCALAPPDATA%\dev.strangesystems.priism-actions`. In PowerShell, add `| Out-Host` to a command to wait for its output.
+- **macOS on Apple Silicon** has an experimental source-only path. The Rust worker reads regular files in the downloaded archive and parses JSON without extracting files or running project scripts. It rejects archives that reach 512 MiB expanded and JSON files over 8 MiB. It runs through the current sign-in session. Go online again after signing in. Native installation and recovery still need verification.
 
 Build on the target OS with GitHub CLI, the Tauri build prerequisites, Rust and Node.js installed. Run `npm ci` and `npm run tauri -- build`. Windows targets NSIS, macOS targets DMG and Linux targets a Debian package. Sign in to github.com using GitHub CLI. On Windows and macOS, enter an owner or repository and select **Go online** for built-in checks.
 
@@ -78,6 +79,8 @@ priism-actions --workflow-run --git PATH REVISION --job JOB --unsandboxed --appr
 **These jobs are not sandboxed.** They run as your Windows account and can reach your files and the network, so `--unsandboxed` is required. Only use it for projects you trust. Each step gets CPU, memory, process and time limits, and anything it leaves running is ended. The job works in a temporary checkout with a temporary profile folder, and your environment variables stay out of it.
 
 Steps use PowerShell 7 unless the workflow names another shell, as on GitHub. `powershell`, `cmd`, `bash` and `sh` also work. Bash comes from Git for Windows. Install the Python, Node and Rust versions the workflow asks for. If one is missing, the job stops before it starts and lists it. Linux and macOS jobs in the same workflow are reported as having no host here.
+
+In the desktop app, choose **Trusted repositories** or **Trusted owner** under Automatic checks. On each new commit, trusted repositories run the Windows jobs in `.github/workflows/ci.yml`. Once a workflow has moved jobs here, only those run. Jobs for other systems, and jobs that wait for them, are shown as skipped. A repository with no Windows job gets the source check. To run one commit of any repository, find it in the list and select **Run jobs**.
 
 ## Optional Windows VM
 
