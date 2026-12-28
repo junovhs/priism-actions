@@ -1,11 +1,14 @@
 //! OS-independent workflow execution engine, structured step/job result schema,
 //! and human/JSON formatters.
 
+use crate::workflow::events::{topo_sort_jobs, EventKind, JobDecision, WorkflowEvent};
+use crate::workflow::expr::{parse_condition_expr, ExprContext};
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
 use crate::workflow::toolchain::ToolKind;
-use crate::workflow::{JobPlan, StepKind, StepPlan, WorkflowPlan, WorkflowSource};
+use crate::workflow::{HostOs, JobPlan, StepKind, StepPlan, WorkflowPlan, WorkflowSource};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -232,6 +235,209 @@ fn make_skipped_step(step: &StepPlan) -> StepRunResult {
     }
 }
 
+fn make_skipped_job(job: &JobPlan) -> JobRunResult {
+    JobRunResult {
+        job_id: job.id.clone(),
+        job_name: job.name.clone(),
+        status: JobStatus::Skipped,
+        failure_kind: None,
+        elapsed_ms: 0,
+        resolved_tools: Vec::new(),
+        steps: job.steps.iter().map(make_skipped_step).collect(),
+    }
+}
+
+fn event_name_str(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Push => "push",
+        EventKind::PullRequest => "pull_request",
+        EventKind::Schedule => "schedule",
+        EventKind::WorkflowDispatch => "workflow_dispatch",
+    }
+}
+
+fn runner_os_str(host_os: HostOs) -> &'static str {
+    match host_os {
+        HostOs::Linux => "Linux",
+        HostOs::Windows => "Windows",
+        HostOs::Macos => "macOS",
+        HostOs::Unsupported => "",
+    }
+}
+
+fn job_status_to_result(status: JobStatus) -> &'static str {
+    match status {
+        JobStatus::Passed => "success",
+        JobStatus::Failed | JobStatus::RunnerError => "failure",
+        JobStatus::Skipped => "skipped",
+    }
+}
+
+fn default_event_for_plan(plan: &WorkflowPlan, req: &SnapshotRequest) -> WorkflowEvent {
+    WorkflowEvent {
+        event: EventKind::Push,
+        sha: revision_from_plan(plan, req),
+        ..WorkflowEvent::default()
+    }
+}
+
+fn build_expr_context(
+    plan: &WorkflowPlan,
+    job: &JobPlan,
+    event: &WorkflowEvent,
+    needs_results: &BTreeMap<String, String>,
+    job_status: &str,
+    step_env: Option<&BTreeMap<String, String>>,
+) -> ExprContext {
+    let mut ctx = ExprContext::new();
+    ctx.runner_os = runner_os_str(job.runner.host_os).to_owned();
+    ctx.job_status = job_status.to_owned();
+
+    let (full_ref, short_ref, ref_type) =
+        if let Some(tag) = event.ref_name.strip_prefix("refs/tags/") {
+            (event.ref_name.clone(), tag.to_owned(), "tag")
+        } else if let Some(branch) = event.ref_name.strip_prefix("refs/heads/") {
+            (event.ref_name.clone(), branch.to_owned(), "branch")
+        } else if !event.ref_name.is_empty() {
+            (
+                format!("refs/heads/{}", event.ref_name),
+                event.ref_name.clone(),
+                "branch",
+            )
+        } else {
+            (String::new(), String::new(), "branch")
+        };
+
+    ctx.set_github("event_name", event_name_str(event.event));
+    ctx.set_github("ref", full_ref);
+    ctx.set_github("ref_name", short_ref);
+    ctx.set_github("ref_type", ref_type);
+    ctx.set_github("sha", &event.sha);
+    ctx.set_github("base_ref", event.base_ref.as_deref().unwrap_or(""));
+    ctx.set_github("head_ref", event.head_ref.as_deref().unwrap_or(""));
+    ctx.set_github("actor", event.actor.as_deref().unwrap_or(""));
+    ctx.set_github("repository", &event.repository);
+    ctx.set_github("workflow", plan.name.as_deref().unwrap_or(""));
+
+    for (k, v) in &event.inputs {
+        ctx.set_input(k, v);
+    }
+    for (k, v) in needs_results {
+        ctx.set_need_result(k, v);
+    }
+    for (k, v) in &plan.env {
+        ctx.set_env(k, v);
+    }
+    for (k, v) in &job.env {
+        ctx.set_env(k, v);
+    }
+    if let Some(env) = step_env {
+        for (k, v) in env {
+            ctx.set_env(k, v);
+        }
+    }
+
+    ctx
+}
+
+fn job_implicit_status(job: &JobPlan, needs_results: &BTreeMap<String, String>) -> &'static str {
+    let mut saw_cancelled = false;
+    let mut saw_skipped = false;
+    for dep_id in &job.needs {
+        match needs_results.get(dep_id).map(String::as_str) {
+            Some("failure") => return "failure",
+            Some("cancelled") => saw_cancelled = true,
+            Some("skipped") => saw_skipped = true,
+            Some("success") => {}
+            _ => saw_skipped = true,
+        }
+    }
+    if saw_cancelled {
+        "cancelled"
+    } else if saw_skipped {
+        "skipped"
+    } else {
+        "success"
+    }
+}
+
+fn evaluate_job_condition(
+    plan: &WorkflowPlan,
+    job: &JobPlan,
+    event: &WorkflowEvent,
+    needs_results: &BTreeMap<String, String>,
+) -> (bool, String) {
+    let status = job_implicit_status(job, needs_results);
+    let ctx = build_expr_context(plan, job, event, needs_results, status, None);
+
+    if let Some(cond_raw) = job.condition.as_deref() {
+        match parse_condition_expr(cond_raw) {
+            Ok(expr) => {
+                let will_run = expr.evaluate(&ctx);
+                let reason = if will_run {
+                    format!("condition '{cond_raw}' evaluated true")
+                } else {
+                    format!("condition '{cond_raw}' evaluated false (status={status})")
+                };
+                (will_run, reason)
+            }
+            Err(err) => (false, format!("invalid job condition '{cond_raw}': {err}")),
+        }
+    } else {
+        let will_run = ctx.is_success();
+        let reason = if will_run {
+            if job.needs.is_empty() {
+                "no dependencies or condition".to_owned()
+            } else {
+                "all direct needs succeeded".to_owned()
+            }
+        } else {
+            format!("upstream need did not succeed (status={status})")
+        };
+        (will_run, reason)
+    }
+}
+
+/// Evaluates job run/skip decisions for a workflow event in topological order without
+/// executing any job (assuming each scheduled job succeeds unless its condition is false).
+#[allow(dead_code)] // Wired by ISS-19 Task 3 (`--workflow-replay` dry-run).
+pub fn evaluate_event_job_decisions(
+    plan: &WorkflowPlan,
+    event: &WorkflowEvent,
+) -> Vec<JobDecision> {
+    let order = match topo_sort_jobs(&plan.jobs) {
+        Ok(order) => order,
+        Err(err) => {
+            return plan
+                .jobs
+                .iter()
+                .map(|j| JobDecision {
+                    job_id: j.id.clone(),
+                    will_run: false,
+                    reason: err.clone(),
+                })
+                .collect();
+        }
+    };
+
+    let mut needs_results: BTreeMap<String, String> = BTreeMap::new();
+    let mut decisions = Vec::with_capacity(plan.jobs.len());
+    for idx in order {
+        let job = &plan.jobs[idx];
+        let (will_run, reason) = evaluate_job_condition(plan, job, event, &needs_results);
+        needs_results.insert(
+            job.id.clone(),
+            if will_run { "success" } else { "skipped" }.to_owned(),
+        );
+        decisions.push(JobDecision {
+            job_id: job.id.clone(),
+            will_run,
+            reason,
+        });
+    }
+    decisions
+}
+
 fn make_job_runner_error(
     job: &JobPlan,
     elapsed_ms: u64,
@@ -271,15 +477,7 @@ fn make_job_runner_error(
     }
 }
 
-/// Executes every job in `plan` independently through `runner`.
-///
-/// Semantics:
-/// - Between jobs: each job gets its own disposable workspace and cache layout;
-///   a failure in one job never skips or corrupts sibling jobs.
-/// - Within one job: on the first failing step `k`, execution stops and steps
-///   `k+1..N` are recorded as `StepStatus::Skipped` with `elapsed_ms: 0`.
-/// - `FailureKind::Project` (step exited non-zero) is kept strictly distinct
-///   from `FailureKind::Runner` (prep/checkout/sandbox/timeout/infra error).
+/// Executes every job in `plan` in topological `needs:` order using a default push event.
 pub fn execute_workflow_plan(
     plan: &WorkflowPlan,
     req: &SnapshotRequest,
@@ -287,12 +485,66 @@ pub fn execute_workflow_plan(
     options: &ExecOptions,
     runner: &dyn StepRunner,
 ) -> WorkflowRunResult {
+    let event = default_event_for_plan(plan, req);
+    execute_workflow_plan_for_event(plan, req, scope, &event, options, runner)
+}
+
+/// Executes jobs in `plan` in Kahn topological `needs:` order for a specific `WorkflowEvent`.
+///
+/// Semantics:
+/// - Jobs are ordered with `topo_sort_jobs(&plan.jobs)`.
+/// - Each job evaluates its `if:` condition (or implicit `success()` requiring all direct
+///   `needs` to be `JobStatus::Passed`) against `github.*`, `inputs.*`, `env.*`, `runner.os`,
+///   and `needs.<id>.result`.
+/// - Condition-false jobs are recorded as `JobStatus::Skipped` with all steps
+///   `StepStatus::Skipped` (`exit_code: None`, `elapsed_ms: 0`) and zero sandbox launches.
+/// - Within an executing job, step `if:` conditions (`success()`, `failure()`, `always()`,
+///   `cancelled()`, etc.) determine whether each step runs after a prior failure.
+/// - `FailureKind::Project` (step exited non-zero) is kept strictly distinct
+///   from `FailureKind::Runner` (prep/checkout/sandbox/timeout/infra error).
+pub fn execute_workflow_plan_for_event(
+    plan: &WorkflowPlan,
+    req: &SnapshotRequest,
+    scope: &str,
+    event: &WorkflowEvent,
+    options: &ExecOptions,
+    runner: &dyn StepRunner,
+) -> WorkflowRunResult {
     let workflow_start = Instant::now();
     let mut job_results = Vec::with_capacity(plan.jobs.len());
 
-    for job in &plan.jobs {
-        let job_result = execute_single_job(plan, job, req, scope, options, runner);
-        job_results.push(job_result);
+    match topo_sort_jobs(&plan.jobs) {
+        Ok(order) => {
+            let mut needs_results: BTreeMap<String, String> = BTreeMap::new();
+            for idx in order {
+                let job = &plan.jobs[idx];
+                let (will_run, _reason) = evaluate_job_condition(plan, job, event, &needs_results);
+                let job_result = if will_run {
+                    execute_single_job(
+                        plan,
+                        job,
+                        req,
+                        scope,
+                        event,
+                        &needs_results,
+                        options,
+                        runner,
+                    )
+                } else {
+                    make_skipped_job(job)
+                };
+                needs_results.insert(
+                    job.id.clone(),
+                    job_status_to_result(job_result.status).to_owned(),
+                );
+                job_results.push(job_result);
+            }
+        }
+        Err(err) => {
+            for job in &plan.jobs {
+                job_results.push(make_job_runner_error(job, 0, err.clone(), Vec::new()));
+            }
+        }
     }
 
     let failure_kind = if job_results
@@ -328,11 +580,14 @@ pub fn execute_workflow_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_single_job(
     plan: &WorkflowPlan,
     job: &JobPlan,
     req: &SnapshotRequest,
     scope: &str,
+    event: &WorkflowEvent,
+    needs_results: &BTreeMap<String, String>,
     options: &ExecOptions,
     runner: &dyn StepRunner,
 ) -> JobRunResult {
@@ -373,9 +628,33 @@ fn execute_single_job(
     let mut job_status = JobStatus::Passed;
     let mut job_failure_kind = None;
     let mut failed = false;
+    let mut timed_out = false;
 
     for step in &job.steps {
-        if failed {
+        if timed_out {
+            steps.push(make_skipped_step(step));
+            continue;
+        }
+
+        let current_status = if failed { "failure" } else { "success" };
+        let should_run = if let Some(cond_raw) = step.condition.as_deref() {
+            let ctx = build_expr_context(
+                plan,
+                job,
+                event,
+                needs_results,
+                current_status,
+                Some(&step.env),
+            );
+            match parse_condition_expr(cond_raw) {
+                Ok(expr) => expr.evaluate(&ctx),
+                Err(_) => false,
+            }
+        } else {
+            !failed
+        };
+
+        if !should_run {
             steps.push(make_skipped_step(step));
             continue;
         }
@@ -406,6 +685,7 @@ fn execute_single_job(
             job_status = JobStatus::RunnerError;
             job_failure_kind = Some(FailureKind::Runner);
             failed = true;
+            timed_out = true;
             continue;
         }
 
@@ -442,8 +722,10 @@ fn execute_single_job(
         match outcome.status {
             StepStatus::Passed | StepStatus::Skipped => {}
             StepStatus::Failed => {
-                job_status = JobStatus::Failed;
-                job_failure_kind = failure_kind;
+                if job_status != JobStatus::RunnerError {
+                    job_status = JobStatus::Failed;
+                    job_failure_kind = failure_kind;
+                }
                 failed = true;
             }
             StepStatus::RunnerError => {
@@ -797,5 +1079,354 @@ jobs:
         );
         assert_eq!(canonical_step_label(&plan.jobs[0].steps[1]), "Step one");
         assert_eq!(canonical_step_label(&plan.jobs[1].steps[1]), "Run echo ok");
+    }
+
+    struct TrackingMockRunner {
+        opened_jobs: Rc<RefCell<Vec<String>>>,
+        ran_steps: Rc<RefCell<Vec<(String, usize)>>>,
+        step_outcomes: BTreeMap<String, BTreeMap<usize, StepOutcome>>,
+    }
+
+    impl StepRunner for TrackingMockRunner {
+        fn open_job(
+            &self,
+            _plan: &WorkflowPlan,
+            job: &JobPlan,
+            _req: &SnapshotRequest,
+            _scope: &str,
+            _effective_limits: &ResourceLimits,
+            _options: &ExecOptions,
+        ) -> Result<Box<dyn JobSession>, String> {
+            self.opened_jobs.borrow_mut().push(job.id.clone());
+            Ok(Box::new(MockSession {
+                outcomes: self.step_outcomes.get(&job.id).cloned().unwrap_or_default(),
+                ran_steps: Rc::clone(&self.ran_steps),
+                job_id: job.id.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn dag_executes_in_topo_order_and_propagates_needs_results() {
+        let yaml = r#"
+name: DAG
+on: [push]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - run: echo deploy
+  report:
+    runs-on: ubuntu-latest
+    needs: [build, deploy]
+    if: always()
+    steps:
+      - run: echo report
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes: BTreeMap::new(),
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &fake_req(), "test/repo", &default_opts(), &runner);
+        assert!(result.passed);
+        assert_eq!(result.failure_kind, None);
+        assert_eq!(
+            *opened.borrow(),
+            vec!["build".to_owned(), "deploy".to_owned(), "report".to_owned()]
+        );
+        let ids: Vec<&str> = result.jobs.iter().map(|j| j.job_id.as_str()).collect();
+        assert_eq!(ids, vec!["build", "deploy", "report"]);
+        assert!(result.jobs.iter().all(|j| j.status == JobStatus::Passed));
+    }
+
+    #[test]
+    fn skipped_upstream_skips_downstream_without_launching_sandbox() {
+        let yaml = r#"
+name: Recovery
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - run: echo deploy
+  after_skip:
+    runs-on: ubuntu-latest
+    needs: [deploy]
+    steps:
+      - run: echo after_skip
+  on_fail:
+    runs-on: ubuntu-latest
+    needs: [build]
+    if: failure() && needs.build.result == 'failure'
+    steps:
+      - run: echo notify_failure
+  cleanup:
+    runs-on: ubuntu-latest
+    needs: [build, deploy]
+    if: always() && needs.deploy.result == 'skipped'
+    steps:
+      - run: echo cleanup
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let mut build_outcomes = BTreeMap::new();
+        build_outcomes.insert(
+            0,
+            StepOutcome {
+                status: StepStatus::Failed,
+                exit_code: Some(1),
+                failure_kind: Some(FailureKind::Project),
+                elapsed_ms: 4,
+                output: "compile failed".to_owned(),
+                truncated: false,
+            },
+        );
+        let mut step_outcomes = BTreeMap::new();
+        step_outcomes.insert("build".to_owned(), build_outcomes);
+
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes,
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &fake_req(), "test/repo", &default_opts(), &runner);
+        assert!(!result.passed);
+        assert_eq!(result.failure_kind, Some(FailureKind::Project));
+
+        let by_id: BTreeMap<&str, &JobRunResult> =
+            result.jobs.iter().map(|j| (j.job_id.as_str(), j)).collect();
+        assert_eq!(by_id["build"].status, JobStatus::Failed);
+        assert_eq!(by_id["deploy"].status, JobStatus::Skipped);
+        assert_eq!(by_id["deploy"].steps[0].status, StepStatus::Skipped);
+        assert_eq!(by_id["deploy"].steps[0].exit_code, None);
+        assert_eq!(by_id["deploy"].steps[0].elapsed_ms, 0);
+        assert_eq!(by_id["after_skip"].status, JobStatus::Skipped);
+        assert_eq!(by_id["on_fail"].status, JobStatus::Passed);
+        assert_eq!(by_id["cleanup"].status, JobStatus::Passed);
+
+        assert!(!opened.borrow().contains(&"deploy".to_owned()));
+        assert!(!opened.borrow().contains(&"after_skip".to_owned()));
+        assert!(opened.borrow().contains(&"on_fail".to_owned()));
+        assert!(opened.borrow().contains(&"cleanup".to_owned()));
+    }
+
+    #[test]
+    fn step_conditions_run_failure_and_always_after_step_error() {
+        let yaml = r#"
+name: StepIf
+on: [push]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: prep
+        run: echo prep
+      - name: fail_here
+        run: exit 3
+      - name: ordinary
+        run: echo skipped
+      - name: explicit_success
+        if: success()
+        run: echo skipped2
+      - name: on_failure
+        if: failure()
+        run: echo recovered
+      - name: always_step
+        if: always()
+        run: echo cleanup
+      - name: only_cancelled
+        if: cancelled()
+        run: echo never
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let mut outcomes = BTreeMap::new();
+        outcomes.insert(
+            1,
+            StepOutcome {
+                status: StepStatus::Failed,
+                exit_code: Some(3),
+                failure_kind: Some(FailureKind::Project),
+                elapsed_ms: 8,
+                output: "boom".to_owned(),
+                truncated: false,
+            },
+        );
+        let mut step_outcomes = BTreeMap::new();
+        step_outcomes.insert("check".to_owned(), outcomes);
+
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes,
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &fake_req(), "test/repo", &default_opts(), &runner);
+        assert!(!result.passed);
+        let job = &result.jobs[0];
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.failure_kind, Some(FailureKind::Project));
+        let statuses: Vec<StepStatus> = job.steps.iter().map(|s| s.status).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                StepStatus::Passed,
+                StepStatus::Failed,
+                StepStatus::Skipped,
+                StepStatus::Skipped,
+                StepStatus::Passed,
+                StepStatus::Passed,
+                StepStatus::Skipped,
+            ]
+        );
+    }
+
+    #[test]
+    fn event_context_filters_jobs_by_event_name_and_inputs() {
+        let yaml = r#"
+name: Events
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: target env
+jobs:
+  dispatch_prod:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'prod'
+    steps:
+      - run: echo prod
+  push_main:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref_name == 'main'
+    steps:
+      - run: echo main
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let mut dispatch_inputs = BTreeMap::new();
+        dispatch_inputs.insert("target".to_owned(), "prod".to_owned());
+        let dispatch_event = WorkflowEvent {
+            delivery_id: "d1".to_owned(),
+            event: EventKind::WorkflowDispatch,
+            repository: "owner/repo".to_owned(),
+            sha: "abc".to_owned(),
+            ref_name: "refs/heads/release".to_owned(),
+            inputs: dispatch_inputs,
+            ..WorkflowEvent::default()
+        };
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes: BTreeMap::new(),
+        };
+
+        let res1 = execute_workflow_plan_for_event(
+            &plan,
+            &fake_req(),
+            "test/repo",
+            &dispatch_event,
+            &default_opts(),
+            &runner,
+        );
+        assert!(res1.passed);
+        assert_eq!(res1.jobs[0].status, JobStatus::Passed);
+        assert_eq!(res1.jobs[1].status, JobStatus::Skipped);
+        assert_eq!(*opened.borrow(), vec!["dispatch_prod".to_owned()]);
+
+        let push_event = WorkflowEvent {
+            delivery_id: "d2".to_owned(),
+            event: EventKind::Push,
+            repository: "owner/repo".to_owned(),
+            sha: "def".to_owned(),
+            ref_name: "refs/heads/main".to_owned(),
+            ..WorkflowEvent::default()
+        };
+        opened.borrow_mut().clear();
+        let res2 = execute_workflow_plan_for_event(
+            &plan,
+            &fake_req(),
+            "test/repo",
+            &push_event,
+            &default_opts(),
+            &runner,
+        );
+        assert!(res2.passed);
+        assert_eq!(res2.jobs[0].status, JobStatus::Skipped);
+        assert_eq!(res2.jobs[1].status, JobStatus::Passed);
+        assert_eq!(*opened.borrow(), vec!["push_main".to_owned()]);
+    }
+
+    #[test]
+    fn evaluate_event_job_decisions_propagates_skipped_needs() {
+        let yaml = r#"
+name: DryRun
+on: [push]
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    if: github.ref_name == 'main'
+    steps:
+      - run: echo gate
+  downstream:
+    runs-on: ubuntu-latest
+    needs: [gate]
+    steps:
+      - run: echo downstream
+  always_job:
+    runs-on: ubuntu-latest
+    needs: [downstream]
+    if: always()
+    steps:
+      - run: echo always
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+
+        let event = WorkflowEvent {
+            event: EventKind::Push,
+            ref_name: "refs/heads/feature".to_owned(),
+            ..WorkflowEvent::default()
+        };
+        let decisions = evaluate_event_job_decisions(&plan, &event);
+        assert_eq!(decisions.len(), 3);
+        assert_eq!(decisions[0].job_id, "gate");
+        assert!(!decisions[0].will_run);
+        assert_eq!(decisions[1].job_id, "downstream");
+        assert!(!decisions[1].will_run);
+        assert_eq!(decisions[2].job_id, "always_job");
+        assert!(decisions[2].will_run);
     }
 }

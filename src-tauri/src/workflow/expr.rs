@@ -122,7 +122,6 @@ pub struct ExprContext {
     pub job_status: String,
 }
 
-#[allow(dead_code)]
 impl ExprContext {
     pub fn new() -> Self {
         Self {
@@ -334,7 +333,6 @@ impl ConditionExpr {
     /// Evaluates the condition with GitHub Actions implicit `success() && (...)` semantics
     /// when no explicit status-check function (`success`, `failure`, `always`, `cancelled`)
     /// appears in the expression.
-    #[allow(dead_code)]
     pub fn evaluate(&self, ctx: &ExprContext) -> bool {
         if !self.has_status_check && !ctx.is_success() {
             return false;

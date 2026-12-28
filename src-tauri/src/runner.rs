@@ -160,8 +160,11 @@ pub(super) struct Board {
     #[serde(default)]
     running: Option<Item>,
     next: u64,
+    #[serde(default)]
+    seen_deliveries: BTreeMap<String, u64>,
 }
 const APPROVAL_LIFETIME: u64 = 15 * 60;
+const MAX_SEEN_DELIVERIES: usize = 256;
 
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -176,6 +179,27 @@ fn current_approval(approved_at: u64, time: u64) -> bool {
 }
 
 impl Board {
+    /// Records `delivery_id` at `time` and returns `true` on first sight, `false` on duplicate.
+    /// Keeps at most `MAX_SEEN_DELIVERIES` most-recent entries by timestamp.
+    pub(super) fn record_delivery(&mut self, delivery_id: &str, time: u64) -> bool {
+        if delivery_id.is_empty() || self.seen_deliveries.contains_key(delivery_id) {
+            return false;
+        }
+        self.seen_deliveries.insert(delivery_id.to_owned(), time);
+        while self.seen_deliveries.len() > MAX_SEEN_DELIVERIES {
+            let Some(oldest_key) = self
+                .seen_deliveries
+                .iter()
+                .min_by_key(|(id, ts)| (**ts, id.as_str()))
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.seen_deliveries.remove(&oldest_key);
+        }
+        true
+    }
+
     fn is_running(&self, repo: &Repo) -> bool {
         self.running
             .as_ref()
@@ -606,6 +630,31 @@ pub(super) fn read_board(config: &Config) -> Result<Board> {
     }
     board.validate_queue()?;
     Ok(board)
+}
+
+/// Atomically records `delivery_id` in `<state_dir>/board.json` for replay deduplication
+/// across process restarts. Returns `true` on first sight, `false` on duplicate.
+#[allow(dead_code)] // Wired by ISS-19 Task 3 (`--workflow-replay`).
+pub(crate) fn record_delivery_in_board(
+    state_dir: &std::path::Path,
+    delivery_id: &str,
+    time: u64,
+) -> Result<bool> {
+    fs::create_dir_all(state_dir).map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700)).map_err(err)?;
+    }
+    let mut board: Board = load_from(state_dir, "board.json")?;
+    let is_new = board.record_delivery(delivery_id, time);
+    if is_new {
+        replace_file(state_dir, "board.json", |file| {
+            serde_json::to_writer(file, &board).map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("Cannot save board.json: {e}"))?;
+    }
+    Ok(is_new)
 }
 impl Board {
     fn validate_queue(&self) -> Result<()> {
@@ -1220,5 +1269,68 @@ mod tests {
         assert!(board.expire_approvals(120 + APPROVAL_LIFETIME));
         assert_eq!(board.history[0].stage, Stage::Skipped);
         assert!(board.items[&r3.id].manual.is_empty());
+    }
+
+    #[test]
+    fn board_record_delivery_deduplicates_persists_and_survives_recover() {
+        let mut board = Board::default();
+        assert!(!board.record_delivery("", 10));
+        assert!(board.record_delivery("del-1", 100));
+        assert!(!board.record_delivery("del-1", 101));
+        assert!(board.record_delivery("del-2", 102));
+
+        let mut restored: Board =
+            serde_json::from_slice(&serde_json::to_vec(&board).unwrap()).unwrap();
+        restored.recover(200);
+        assert!(!restored.record_delivery("del-1", 201));
+        assert!(!restored.record_delivery("del-2", 202));
+        assert!(restored.record_delivery("del-3", 203));
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(record_delivery_in_board(dir.path(), "evt-a", 1000).unwrap());
+        assert!(!record_delivery_in_board(dir.path(), "evt-a", 1001).unwrap());
+        assert!(record_delivery_in_board(dir.path(), "evt-b", 1002).unwrap());
+    }
+
+    #[test]
+    fn board_record_delivery_caps_at_256_most_recent() {
+        let mut board = Board::default();
+        for i in 1..=260u64 {
+            assert!(board.record_delivery(&format!("del-{i}"), i));
+        }
+        assert_eq!(board.seen_deliveries.len(), MAX_SEEN_DELIVERIES);
+        for evicted in 1..=4 {
+            assert!(!board
+                .seen_deliveries
+                .contains_key(&format!("del-{evicted}")));
+        }
+        for retained in 5..=260 {
+            assert!(board
+                .seen_deliveries
+                .contains_key(&format!("del-{retained}")));
+        }
+        // Existing entry stays rejected; evicted entry is treated as new again.
+        assert!(!board.record_delivery("del-260", 999));
+        assert!(board.record_delivery("del-1", 1000));
+        assert_eq!(board.seen_deliveries.len(), MAX_SEEN_DELIVERIES);
+        assert!(!board.seen_deliveries.contains_key("del-5"));
+    }
+
+    #[test]
+    fn legacy_board_without_seen_deliveries_deserializes() {
+        let legacy_json = r#"{
+            "identity": "123",
+            "scope": "octo",
+            "items": {},
+            "history": [],
+            "last": 10,
+            "error": "",
+            "active": "",
+            "next": 0
+        }"#;
+        let mut board: Board = serde_json::from_str(legacy_json).unwrap();
+        assert!(board.seen_deliveries.is_empty());
+        assert!(board.record_delivery("legacy-del-1", 50));
+        assert!(!board.record_delivery("legacy-del-1", 51));
     }
 }
