@@ -1,6 +1,8 @@
 pub mod actions;
 pub mod deps;
+pub mod events;
 pub mod exec;
+pub mod expr;
 pub mod limits;
 pub mod parity;
 pub mod parser;
