@@ -261,18 +261,253 @@ fn collect(mut cmd: Command) -> Result<(bool, String)> {
         ),
     ))
 }
+fn build_snapshot_request(
+    source_kind: String,
+    path: String,
+    revision: Option<String>,
+    workflow_path: Option<String>,
+) -> Result<workflow::snapshot::SnapshotRequest> {
+    let default_wf = || workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned();
+    match source_kind.as_str() {
+        "git" | "git_snapshot" | "git_commit" => {
+            let revision = revision
+                .filter(|r| !r.is_empty())
+                .ok_or("Missing git revision.")?;
+            Ok(workflow::snapshot::SnapshotRequest::GitCommit {
+                repo_path: path,
+                revision,
+                workflow_path: workflow_path.unwrap_or_else(default_wf),
+            })
+        }
+        "archive" => {
+            if revision.is_some() {
+                return Err("Revision is only supported for git workflow sources.".into());
+            }
+            Ok(workflow::snapshot::SnapshotRequest::Archive {
+                archive_path: path,
+                workflow_path: workflow_path.unwrap_or_else(default_wf),
+            })
+        }
+        "file" => {
+            if revision.is_some() || workflow_path.is_some() {
+                return Err(
+                    "Revision and workflow path are not supported for file workflow sources."
+                        .into(),
+                );
+            }
+            Ok(workflow::snapshot::SnapshotRequest::File { path })
+        }
+        _ => Err(format!(
+            "Unsupported workflow source kind '{source_kind}'. Use git, archive, or file."
+        )),
+    }
+}
+
+#[tauri::command]
+async fn workflow_plan(
+    source_kind: String,
+    path: String,
+    revision: Option<String>,
+    workflow_path: Option<String>,
+) -> Result<workflow::WorkflowPlan> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let req = build_snapshot_request(source_kind, path, revision, workflow_path)?;
+        workflow::plan_from_snapshot(&req)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn workflow_plan_usage() -> &'static str {
+    "Usage: priism-actions --workflow-plan (--git <REPO> <REV> [--workflow <PATH>] | --archive <TGZ> [--workflow <PATH>] | --file <YAML>) [--json]"
+}
+
+enum WorkflowCliSource {
+    Git { repo: String, rev: String },
+    Archive { archive: String },
+    File { file: String },
+}
+
+fn parse_workflow_plan_args(
+    args: &[String],
+) -> Result<(workflow::snapshot::SnapshotRequest, bool)> {
+    let mut source: Option<WorkflowCliSource> = None;
+    let mut workflow_path: Option<String> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--git" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_plan_usage()
+                    ));
+                }
+                let repo = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <REPO> after --git.\n{}", workflow_plan_usage())
+                })?;
+                let rev = args.get(i + 2).ok_or_else(|| {
+                    format!(
+                        "Missing <REV> after --git <REPO>.\n{}",
+                        workflow_plan_usage()
+                    )
+                })?;
+                source = Some(WorkflowCliSource::Git {
+                    repo: repo.clone(),
+                    rev: rev.clone(),
+                });
+                i += 3;
+            }
+            "--archive" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_plan_usage()
+                    ));
+                }
+                let archive = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <TGZ> after --archive.\n{}", workflow_plan_usage())
+                })?;
+                source = Some(WorkflowCliSource::Archive {
+                    archive: archive.clone(),
+                });
+                i += 2;
+            }
+            "--file" => {
+                if source.is_some() {
+                    return Err(format!(
+                        "Only one source flag may be specified.\n{}",
+                        workflow_plan_usage()
+                    ));
+                }
+                let file = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <YAML> after --file.\n{}", workflow_plan_usage())
+                })?;
+                source = Some(WorkflowCliSource::File { file: file.clone() });
+                i += 2;
+            }
+            "--workflow" => {
+                if workflow_path.is_some() {
+                    return Err(format!(
+                        "Duplicate --workflow flag.\n{}",
+                        workflow_plan_usage()
+                    ));
+                }
+                let path = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <PATH> after --workflow.\n{}",
+                        workflow_plan_usage()
+                    )
+                })?;
+                workflow_path = Some(path.clone());
+                i += 2;
+            }
+            "--json" => {
+                if json {
+                    return Err(format!("Duplicate --json flag.\n{}", workflow_plan_usage()));
+                }
+                json = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument '{other}' for --workflow-plan.\n{}",
+                    workflow_plan_usage()
+                ));
+            }
+        }
+    }
+
+    let source = source.ok_or_else(|| {
+        format!(
+            "Missing workflow source flag (--git, --archive, or --file).\n{}",
+            workflow_plan_usage()
+        )
+    })?;
+
+    let req = match source {
+        WorkflowCliSource::Git { repo, rev } => workflow::snapshot::SnapshotRequest::GitCommit {
+            repo_path: repo,
+            revision: rev,
+            workflow_path: workflow_path
+                .unwrap_or_else(|| workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned()),
+        },
+        WorkflowCliSource::Archive { archive } => workflow::snapshot::SnapshotRequest::Archive {
+            archive_path: archive,
+            workflow_path: workflow_path
+                .unwrap_or_else(|| workflow::snapshot::DEFAULT_WORKFLOW_PATH.to_owned()),
+        },
+        WorkflowCliSource::File { file } => {
+            if workflow_path.is_some() {
+                return Err(format!(
+                    "--workflow cannot be combined with --file.\n{}",
+                    workflow_plan_usage()
+                ));
+            }
+            workflow::snapshot::SnapshotRequest::File { path: file }
+        }
+    };
+
+    Ok((req, json))
+}
+
+fn run_workflow_plan_cli(args: &[String]) -> i32 {
+    let (req, json) = match parse_workflow_plan_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let plan = match workflow::plan_from_snapshot(&req) {
+        Ok(plan) => plan,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
+        }
+    };
+
+    let rendered = if json {
+        match workflow::render::format_plan_json(&plan) {
+            Ok(out) => out,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+        }
+    } else {
+        workflow::render::format_plan_text(&plan)
+    };
+
+    if json {
+        println!("{rendered}");
+    } else {
+        print!("{rendered}");
+    }
+
+    if plan.launchable {
+        0
+    } else {
+        2
+    }
+}
+
 fn main() {
-    if let Some(r) = runner::cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--workflow-plan") {
+        std::process::exit(run_workflow_plan_cli(&args[1..]));
+    }
+    if let Some(r) = runner::cli(&args) {
         if let Err(e) = r {
             eprintln!("{e}");
             std::process::exit(1)
         }
         return;
     }
-    if let Some(repo) = std::env::args()
-        .nth(1)
-        .filter(|a| a.starts_with("--check="))
-    {
+    if let Some(repo) = args.first().filter(|a| a.starts_with("--check=")) {
         match execute(repo[8..].into(), 0) {
             Ok(run) => {
                 println!("{}\n{}", run.sha, run.log);
@@ -293,7 +528,8 @@ fn main() {
             login,
             runner::status,
             runner::preview,
-            runner::control
+            runner::control,
+            workflow_plan
         ])
         .run(tauri::generate_context!())
         .expect("desktop runtime");
