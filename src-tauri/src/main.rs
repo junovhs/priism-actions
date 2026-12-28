@@ -71,7 +71,7 @@ fn valid(repo: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }
-#[derive(Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Stage {
     #[default]
@@ -79,6 +79,7 @@ enum Stage {
     Source,
     Tests,
     Script,
+    Workflow,
     Adapter,
     Setup,
     Interrupted,
@@ -92,6 +93,8 @@ struct Run {
     stage: Stage,
     passed: bool,
     log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workflow: Option<workflow::exec::WorkflowRunResult>,
 }
 fn execute(repo: String, level: usize) -> Result<Run> {
     if !valid(&repo) || level > 2 {
@@ -150,6 +153,7 @@ fn run_at(
         stage,
         passed,
         log,
+        workflow: None,
     })
 }
 #[cfg(target_os = "linux")]

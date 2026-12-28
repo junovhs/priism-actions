@@ -1,11 +1,242 @@
 use super::*;
+use crate::workflow::exec::{execute_workflow_plan, format_run_text, ExecOptions, StepRunner};
+use crate::workflow::limits::ResourceLimits;
+use crate::workflow::snapshot::{SnapshotRequest, DEFAULT_WORKFLOW_PATH};
 use std::thread::{self, JoinHandle};
 
-fn execute_item(item: Item, config: Config) -> Result<Run> {
-    let script =
-        item.manual == "linux" || (item.manual.is_empty() && config.trust.allows(&item.repo));
+fn is_linux_trusted(item: &Item, config: &Config) -> bool {
+    item.manual == "linux" || (item.manual.is_empty() && config.trust.allows(&item.repo))
+}
+
+fn execute_workflow_request(
+    req: &SnapshotRequest,
+    scope: &str,
+    sha: &str,
+    cache_root: PathBuf,
+    limits: ResourceLimits,
+    allow_network_prep: bool,
+    step_runner: &dyn StepRunner,
+) -> Result<Run> {
+    if let Err(e) = limits.validate() {
+        return Ok(Run {
+            sha: sha.into(),
+            stage: Stage::Setup,
+            passed: false,
+            log: e,
+            workflow: None,
+        });
+    }
+    let plan = match crate::workflow::plan_from_snapshot(req) {
+        Ok(plan) => plan,
+        Err(e) => {
+            return Ok(Run {
+                sha: sha.into(),
+                stage: Stage::Setup,
+                passed: false,
+                log: e,
+                workflow: None,
+            });
+        }
+    };
+    if !plan.launchable {
+        let diag = crate::workflow::render::format_plan_text(&plan);
+        return Ok(Run {
+            sha: sha.into(),
+            stage: Stage::Setup,
+            passed: false,
+            log: format!("Workflow is not launchable.\n{diag}"),
+            workflow: None,
+        });
+    }
+    let options = ExecOptions {
+        allow_network_prep,
+        limits,
+        cache_root,
+    };
+    let result = execute_workflow_plan(&plan, req, scope, &options, step_runner);
+    let log = format_run_text(&result);
+    let passed = result.passed;
+    let revision = result.revision.clone();
+    Ok(Run {
+        sha: revision,
+        stage: Stage::Workflow,
+        passed,
+        log,
+        workflow: Some(result),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_tarball_entries(archive: &std::path::Path) -> Result<(bool, bool)> {
+    let file = fs::File::open(archive).map_err(err)?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(gz);
+    let mut has_script = false;
+    let mut has_ci_yml = false;
+    for entry in tar.entries().map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let path = entry.path().map_err(err)?;
+        let mut components = path.components();
+        let _top = components.next();
+        let rel = components.as_path();
+        if rel == std::path::Path::new("priism-actions.sh") {
+            has_script = true;
+            break;
+        }
+        if rel == std::path::Path::new(DEFAULT_WORKFLOW_PATH) {
+            has_ci_yml = true;
+        }
+    }
+    Ok((has_script, has_ci_yml))
+}
+
+#[cfg(target_os = "linux")]
+fn run_trusted_linux_tarball(
+    item: &Item,
+    config: &Config,
+    step_runner: &dyn StepRunner,
+) -> Result<Run> {
+    if !valid(&item.repo.name)
+        || config.level > 2
+        || item.repo.sha.len() != 40
+        || !item.repo.sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Invalid job".into());
+    }
+    let tmp = tempfile::tempdir().map_err(err)?;
+    let archive = tmp.path().join("source.tar.gz");
+    let file = fs::File::create(&archive).map_err(err)?;
+    github::download(
+        &[&format!(
+            "repos/{}/tarball/{}",
+            item.repo.name, item.repo.sha
+        )],
+        90,
+        128 << 20,
+        file,
+    )?;
+    let (has_script, has_ci_yml) = inspect_tarball_entries(&archive)?;
+    if has_script || !has_ci_yml {
+        let (stage, passed, log) = sandbox(&archive, config.level, true)?;
+        return Ok(Run {
+            sha: item.repo.sha.clone(),
+            stage,
+            passed,
+            log,
+            workflow: None,
+        });
+    }
+    let req = SnapshotRequest::Archive {
+        archive_path: archive.to_string_lossy().into_owned(),
+        workflow_path: DEFAULT_WORKFLOW_PATH.to_owned(),
+    };
+    let limits = config
+        .limits
+        .clone()
+        .unwrap_or_else(ResourceLimits::workflow_default);
+    execute_workflow_request(
+        &req,
+        &item.repo.name,
+        &item.repo.sha,
+        root().join("workflow-cache"),
+        limits,
+        false,
+        step_runner,
+    )
+}
+
+fn execute_item_with_runner(
+    item: Item,
+    config: Config,
+    step_runner: &dyn StepRunner,
+) -> Result<Run> {
+    if let Some(snapshot) = &item.local_snapshot {
+        if item.manual == "windows" {
+            return Err("Windows adapter is not supported for local workflow snapshots.".into());
+        }
+        if !is_linux_trusted(&item, &config) {
+            return Ok(Run {
+                sha: item.repo.sha,
+                stage: Stage::Skipped,
+                passed: false,
+                log: "Refusing to execute local workflow under safe trust mode. Explicit revision approval (--approve) is required.".into(),
+                workflow: None,
+            });
+        }
+        let req = SnapshotRequest::GitCommit {
+            repo_path: snapshot.repo_path.clone(),
+            revision: snapshot.revision.clone(),
+            workflow_path: snapshot.workflow_path.clone(),
+        };
+        let cache_root = snapshot
+            .cache_dir
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root().join("workflow-cache"));
+        let limits = snapshot
+            .limits
+            .clone()
+            .or_else(|| config.limits.clone())
+            .unwrap_or_else(ResourceLimits::workflow_default);
+        return execute_workflow_request(
+            &req,
+            &item.repo.name,
+            &snapshot.revision,
+            cache_root,
+            limits,
+            snapshot.allow_network_prep,
+            step_runner,
+        );
+    }
+
+    let script = is_linux_trusted(&item, &config);
     let guest = (item.manual == "windows").then(windows);
+    #[cfg(target_os = "linux")]
+    if script && guest.is_none() {
+        return run_trusted_linux_tarball(&item, &config, step_runner);
+    }
+    let _ = step_runner;
     run_at(&item.repo.name, &item.repo.sha, config.level, script, guest)
+}
+
+fn execute_item(item: Item, config: Config) -> Result<Run> {
+    let runner = crate::isolation::default_step_runner();
+    execute_item_with_runner(item, config, runner.as_ref())
+}
+
+#[allow(dead_code)] // Wired by ISS-17 Task 3 (--workflow-run CLI).
+pub fn run_one_ready_job(config: &Config) -> Result<Option<Record>> {
+    let runner = crate::isolation::default_step_runner();
+    run_one_ready_job_with_runner(config, runner.as_ref())
+}
+
+#[allow(dead_code)] // Called by run_one_ready_job and unit tests.
+fn run_one_ready_job_with_runner(
+    config: &Config,
+    step_runner: &dyn StepRunner,
+) -> Result<Option<Record>> {
+    let mut board = read_board(config)?;
+    let timestamp = now();
+    if board.expire_approvals(timestamp) {
+        save("board.json", &board)?;
+    }
+    let Some(item) = board.ready(timestamp) else {
+        return Ok(None);
+    };
+    let Some(slot) = job_slot()? else {
+        return Err("Another job is running. Wait for it to finish.".into());
+    };
+    board.start(item.clone());
+    save("board.json", &board)?;
+    let result = {
+        let _slot = slot;
+        execute_item_with_runner(item, config.clone(), step_runner)
+    };
+    let active = board.running.take().ok_or("Missing active job")?;
+    board.finish(active, result, now());
+    save("board.json", &board)?;
+    Ok(board.history.first().cloned())
 }
 
 pub(super) fn run() -> Result<()> {
@@ -112,5 +343,261 @@ pub(super) fn run() -> Result<()> {
             }
         }
         thread::sleep(Duration::from_secs(2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::exec::{JobSession, ResolvedToolSummary, StepOutcome, StepStatus};
+    use crate::workflow::{JobPlan, StepPlan, WorkflowPlan};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct CountingSession {
+        step_calls: Arc<AtomicUsize>,
+    }
+
+    impl JobSession for CountingSession {
+        fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
+            Vec::new()
+        }
+
+        fn run_step(
+            &mut self,
+            _job: &JobPlan,
+            _step: &StepPlan,
+            _remaining_timeout_secs: u64,
+        ) -> StepOutcome {
+            self.step_calls.fetch_add(1, Ordering::SeqCst);
+            StepOutcome {
+                status: StepStatus::Passed,
+                exit_code: Some(0),
+                failure_kind: None,
+                elapsed_ms: 1,
+                output: "mock ok".into(),
+                truncated: false,
+            }
+        }
+    }
+
+    struct CountingRunner {
+        open_calls: Arc<AtomicUsize>,
+        step_calls: Arc<AtomicUsize>,
+    }
+
+    impl StepRunner for CountingRunner {
+        fn open_job(
+            &self,
+            _plan: &WorkflowPlan,
+            _job: &JobPlan,
+            _req: &SnapshotRequest,
+            _scope: &str,
+            _effective_limits: &ResourceLimits,
+            _options: &ExecOptions,
+        ) -> std::result::Result<Box<dyn JobSession>, String> {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountingSession {
+                step_calls: Arc::clone(&self.step_calls),
+            }))
+        }
+    }
+
+    struct EnvGuard {
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(path: &std::path::Path) -> Self {
+            let prev = std::env::var_os("PRIISM_STATE_DIR");
+            std::env::set_var("PRIISM_STATE_DIR", path);
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = &self.prev {
+                std::env::set_var("PRIISM_STATE_DIR", prev);
+            } else {
+                std::env::remove_var("PRIISM_STATE_DIR");
+            }
+        }
+    }
+
+    fn init_temp_workflow_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(
+            wf_dir.join("ci.yml"),
+            "name: CI\non: [push]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["add", ".github/workflows/ci.yml"]);
+        git(&["commit", "-m", "init"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        (dir, sha)
+    }
+
+    #[test]
+    fn queue_trust_gate_job_slot_and_approved_workflow_execution() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(state_dir.path());
+        let (repo_dir, sha) = init_temp_workflow_repo();
+
+        let config = Config {
+            scope: "local".into(),
+            level: 0,
+            trust: Trust::Safe,
+            limits: None,
+            identity: "local-id".into(),
+        };
+        let snapshot = LocalSnapshotRef {
+            repo_path: repo_dir.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: DEFAULT_WORKFLOW_PATH.into(),
+            cache_dir: None,
+            allow_network_prep: false,
+            limits: None,
+        };
+
+        let open_calls = Arc::new(AtomicUsize::new(0));
+        let step_calls = Arc::new(AtomicUsize::new(0));
+        let runner = CountingRunner {
+            open_calls: Arc::clone(&open_calls),
+            step_calls: Arc::clone(&step_calls),
+        };
+
+        // 1. Unapproved under Trust::Safe: zero execution, recorded as Skipped.
+        let mut board = Board {
+            scope: config.scope.clone(),
+            identity: config.identity.clone(),
+            session: "sess-1".into(),
+            ..Board::default()
+        };
+        let t = now();
+        let repo = board.enqueue_local_snapshot(snapshot.clone(), t).unwrap();
+        save("board.json", &board).unwrap();
+
+        let rec = run_one_ready_job_with_runner(&config, &runner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.stage, Stage::Skipped);
+        assert!(!rec.passed);
+        assert!(rec.workflow.is_none());
+        assert!(rec.log.contains("safe trust mode"));
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(step_calls.load(Ordering::SeqCst), 0);
+        assert!(run_one_ready_job_with_runner(&config, &runner)
+            .unwrap()
+            .is_none());
+
+        // 2. Expired approval rejected before dispatch.
+        let mut board = read_board(&config).unwrap();
+        board.enqueue_local_snapshot(snapshot.clone(), t).unwrap();
+        let item = board.items.get_mut(&repo.id).unwrap();
+        item.manual = "linux".into();
+        item.approved_at = t.saturating_sub(APPROVAL_LIFETIME + 5);
+        save("board.json", &board).unwrap();
+
+        assert!(run_one_ready_job_with_runner(&config, &runner)
+            .unwrap()
+            .is_none());
+        let after_expire = read_board(&config).unwrap();
+        assert_eq!(after_expire.history[0].stage, Stage::Skipped);
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Holding job.lock blocks concurrent dispatch.
+        let mut board = read_board(&config).unwrap();
+        board.session = "sess-2".into();
+        let repo = board.enqueue_local_snapshot(snapshot, t).unwrap();
+        board.approve_local_snapshot("sess-2", &repo, t, t).unwrap();
+        save("board.json", &board).unwrap();
+
+        let held_lock = job_slot().unwrap().unwrap();
+        assert!(run_one_ready_job_with_runner(&config, &runner).is_err());
+        assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+        drop(held_lock);
+
+        // 4. Approved run executes through Board::ready -> start -> finish -> board.json.
+        let rec = run_one_ready_job_with_runner(&config, &runner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.stage, Stage::Workflow);
+        assert!(rec.passed);
+        assert_eq!(rec.sha, sha);
+        assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(step_calls.load(Ordering::SeqCst), 1);
+
+        let persisted: Board = load("board.json").unwrap();
+        assert_eq!(persisted.history[0].stage, Stage::Workflow);
+        assert!(persisted.history[0].passed);
+        let wf = persisted.history[0].workflow.as_ref().unwrap();
+        assert_eq!(wf.revision, sha);
+        assert_eq!(wf.jobs.len(), 1);
+        assert!(persisted.running.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tarball_inspection_preserves_priism_actions_sh_precedence() {
+        fn make_tar_gz(entries: &[(&str, &str)]) -> tempfile::NamedTempFile {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            for (path, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, path, content.as_bytes())
+                    .unwrap();
+            }
+            let enc = builder.into_inner().unwrap();
+            enc.finish().unwrap()
+        }
+
+        let both = make_tar_gz(&[
+            ("o-r-1/priism-actions.sh", "#!/bin/sh\necho hi\n"),
+            ("o-r-1/.github/workflows/ci.yml", "name: CI\n"),
+        ]);
+        assert!(inspect_tarball_entries(both.path()).unwrap().0);
+
+        let wf_only = make_tar_gz(&[("o-r-1/.github/workflows/ci.yml", "name: CI\n")]);
+        assert_eq!(
+            inspect_tarball_entries(wf_only.path()).unwrap(),
+            (false, true)
+        );
+
+        let neither = make_tar_gz(&[("o-r-1/README.md", "hi\n")]);
+        assert_eq!(
+            inspect_tarball_entries(neither.path()).unwrap(),
+            (false, false)
+        );
     }
 }
