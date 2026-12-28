@@ -1,6 +1,7 @@
 //! OS-independent workflow execution engine, structured step/job result schema,
 //! and human/JSON formatters.
 
+use crate::workflow::browser::BrowserProfileConfig;
 use crate::workflow::events::{topo_sort_jobs, EventKind, JobDecision, WorkflowEvent};
 use crate::workflow::expr::{parse_condition_expr, ExprContext};
 use crate::workflow::limits::ResourceLimits;
@@ -8,7 +9,7 @@ use crate::workflow::snapshot::SnapshotRequest;
 use crate::workflow::toolchain::ToolKind;
 use crate::workflow::{HostOs, JobPlan, StepKind, StepPlan, WorkflowPlan, WorkflowSource};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -92,6 +93,8 @@ pub struct ExecOptions {
     pub allow_network_prep: bool,
     pub limits: ResourceLimits,
     pub cache_root: PathBuf,
+    pub selected_jobs: Option<Vec<String>>,
+    pub browser: BrowserProfileConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,6 +510,94 @@ pub fn execute_workflow_plan(
 ///   `cancelled()`, etc.) determine whether each step runs after a prior failure.
 /// - `FailureKind::Project` (step exited non-zero) is kept strictly distinct
 ///   from `FailureKind::Runner` (prep/checkout/sandbox/timeout/infra error).
+fn validate_selected_jobs<'a>(
+    plan: &'a WorkflowPlan,
+    selected: &'a [String],
+) -> Result<BTreeSet<&'a str>, Vec<JobRunResult>> {
+    if selected.is_empty() {
+        let mut results = Vec::with_capacity(plan.jobs.len());
+        for (idx, job) in plan.jobs.iter().enumerate() {
+            if idx == 0 {
+                results.push(make_job_runner_error(
+                    job,
+                    0,
+                    "No jobs selected for execution.".to_owned(),
+                    Vec::new(),
+                ));
+            } else {
+                results.push(make_skipped_job(job));
+            }
+        }
+        return Err(results);
+    }
+
+    let mut selected_set = BTreeSet::new();
+    let mut unknown_ids = Vec::new();
+    let mut blocked_ids = BTreeSet::new();
+
+    for id in selected {
+        match plan.jobs.iter().find(|j| j.id == *id) {
+            Some(job) => {
+                if !job.launchable {
+                    blocked_ids.insert(job.id.as_str());
+                } else {
+                    selected_set.insert(job.id.as_str());
+                }
+            }
+            None => {
+                if !unknown_ids.contains(&id.as_str()) {
+                    unknown_ids.push(id.as_str());
+                }
+            }
+        }
+    }
+
+    if unknown_ids.is_empty() && blocked_ids.is_empty() {
+        return Ok(selected_set);
+    }
+
+    let mut results = Vec::with_capacity(plan.jobs.len() + unknown_ids.len());
+    for job in &plan.jobs {
+        if blocked_ids.contains(job.id.as_str()) {
+            results.push(make_job_runner_error(
+                job,
+                0,
+                format!("Selected job '{}' is not launchable.", job.id),
+                Vec::new(),
+            ));
+        } else {
+            results.push(make_skipped_job(job));
+        }
+    }
+    for unknown_id in unknown_ids {
+        let message = format!("Unknown selected job '{unknown_id}'.");
+        let (output, truncated) = truncate_output_tail(message.as_bytes(), MAX_STEP_OUTPUT_BYTES);
+        results.push(JobRunResult {
+            job_id: unknown_id.to_owned(),
+            job_name: None,
+            status: JobStatus::RunnerError,
+            failure_kind: Some(FailureKind::Runner),
+            elapsed_ms: 0,
+            resolved_tools: Vec::new(),
+            steps: vec![StepRunResult {
+                index: 0,
+                id: None,
+                name: None,
+                kind: "selection".to_owned(),
+                command: None,
+                working_directory: None,
+                status: StepStatus::RunnerError,
+                exit_code: None,
+                failure_kind: Some(FailureKind::Runner),
+                elapsed_ms: 0,
+                output,
+                truncated,
+            }],
+        });
+    }
+    Err(results)
+}
+
 pub fn execute_workflow_plan_for_event(
     plan: &WorkflowPlan,
     req: &SnapshotRequest,
@@ -518,11 +609,38 @@ pub fn execute_workflow_plan_for_event(
     let workflow_start = Instant::now();
     let mut job_results = Vec::with_capacity(plan.jobs.len());
 
+    let selected_set = match options.selected_jobs.as_deref() {
+        Some(selected) => match validate_selected_jobs(plan, selected) {
+            Ok(set) => Some(set),
+            Err(refused_results) => {
+                return WorkflowRunResult {
+                    schema_version: WORKFLOW_RUN_SCHEMA_VERSION,
+                    workflow_name: plan.name.clone(),
+                    workflow_path: workflow_path_from_source(&plan.source),
+                    workflow_sha256: plan.sha256.clone(),
+                    revision: revision_from_plan(plan, req),
+                    passed: false,
+                    failure_kind: Some(FailureKind::Runner),
+                    elapsed_ms: workflow_start.elapsed().as_millis() as u64,
+                    jobs: refused_results,
+                };
+            }
+        },
+        None => None,
+    };
+
     match topo_sort_jobs(&plan.jobs) {
         Ok(order) => {
             let mut needs_results: BTreeMap<String, String> = BTreeMap::new();
             for idx in order {
                 let job = &plan.jobs[idx];
+                if let Some(selected) = selected_set.as_ref() {
+                    if !selected.contains(job.id.as_str()) {
+                        needs_results.insert(job.id.clone(), "skipped".to_owned());
+                        job_results.push(make_skipped_job(job));
+                        continue;
+                    }
+                }
                 let (will_run, _reason) = evaluate_job_condition(plan, job, event, &needs_results);
                 let job_result = if will_run {
                     execute_single_job(
@@ -859,6 +977,8 @@ mod tests {
             allow_network_prep: false,
             limits: ResourceLimits::workflow_default(),
             cache_root: PathBuf::from("/tmp/fake-cache"),
+            selected_jobs: None,
+            browser: BrowserProfileConfig::default(),
         }
     }
 
@@ -1537,5 +1657,116 @@ jobs:
         assert!(!decisions[1].will_run);
         assert_eq!(decisions[2].job_id, "c_with_needs");
         assert!(decisions[2].will_run);
+    }
+
+    #[test]
+    fn selective_job_execution_runs_launchable_app_and_skips_blocked_deploy() {
+        let yaml = r#"
+name: MultiJob
+on: push
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - run: echo check
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [app]
+    env:
+      TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+    steps:
+      - run: echo publish
+"#;
+        let plan = parse_fixture(yaml);
+        assert!(!plan.launchable);
+        assert!(plan.jobs.iter().find(|j| j.id == "app").unwrap().launchable);
+        assert!(
+            !plan
+                .jobs
+                .iter()
+                .find(|j| j.id == "deploy")
+                .unwrap()
+                .launchable
+        );
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes: BTreeMap::new(),
+        };
+
+        let mut opts = default_opts();
+        opts.selected_jobs = Some(vec!["app".to_owned()]);
+        let res = execute_workflow_plan(&plan, &fake_req(), "test/repo", &opts, &runner);
+        assert!(res.passed);
+        assert_eq!(res.failure_kind, None);
+        assert_eq!(*opened.borrow(), vec!["app".to_owned()]);
+
+        let by_id: BTreeMap<&str, &JobRunResult> =
+            res.jobs.iter().map(|j| (j.job_id.as_str(), j)).collect();
+        assert_eq!(by_id["app"].status, JobStatus::Passed);
+        assert_eq!(by_id["deploy"].status, JobStatus::Skipped);
+        assert!(by_id["deploy"]
+            .steps
+            .iter()
+            .all(|s| s.status == StepStatus::Skipped));
+    }
+
+    #[test]
+    fn selective_job_execution_refuses_non_launchable_or_unknown_job_before_launch() {
+        let yaml = r#"
+name: MultiJob
+on: push
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo check
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+    steps:
+      - run: echo publish
+"#;
+        let plan = parse_fixture(yaml);
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let runner = TrackingMockRunner {
+            opened_jobs: Rc::clone(&opened),
+            ran_steps: Rc::clone(&ran),
+            step_outcomes: BTreeMap::new(),
+        };
+
+        let mut opts = default_opts();
+        opts.selected_jobs = Some(vec!["app".to_owned(), "deploy".to_owned()]);
+        let blocked_res = execute_workflow_plan(&plan, &fake_req(), "test/repo", &opts, &runner);
+        assert!(!blocked_res.passed);
+        assert_eq!(blocked_res.failure_kind, Some(FailureKind::Runner));
+        assert!(opened.borrow().is_empty(), "must refuse before launch");
+        let by_id: BTreeMap<&str, &JobRunResult> = blocked_res
+            .jobs
+            .iter()
+            .map(|j| (j.job_id.as_str(), j))
+            .collect();
+        assert_eq!(by_id["app"].status, JobStatus::Skipped);
+        assert_eq!(by_id["deploy"].status, JobStatus::RunnerError);
+
+        opts.selected_jobs = Some(vec!["app".to_owned(), "no_such_job".to_owned()]);
+        let unknown_res = execute_workflow_plan(&plan, &fake_req(), "test/repo", &opts, &runner);
+        assert!(!unknown_res.passed);
+        assert_eq!(unknown_res.failure_kind, Some(FailureKind::Runner));
+        assert!(opened.borrow().is_empty(), "must refuse before launch");
+        assert!(unknown_res
+            .jobs
+            .iter()
+            .any(|j| j.job_id == "no_such_job" && j.status == JobStatus::RunnerError));
     }
 }

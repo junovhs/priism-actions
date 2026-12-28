@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod browser;
 pub mod deps;
 pub mod events;
 pub mod exec;
@@ -37,6 +38,12 @@ pub enum WorkflowSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcurrencySpec {
+    pub group: String,
+    pub cancel_in_progress: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowPlan {
     pub schema_version: u32,
     pub source: WorkflowSource,
@@ -46,6 +53,8 @@ pub struct WorkflowPlan {
     pub permissions: BTreeMap<String, String>,
     pub env: BTreeMap<String, String>,
     pub defaults: RunDefaults,
+    #[serde(default)]
+    pub concurrency: Option<ConcurrencySpec>,
     pub jobs: Vec<JobPlan>,
     pub diagnostics: Vec<Diagnostic>,
     pub launchable: bool,

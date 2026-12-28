@@ -6,6 +6,7 @@ use super::{
     default_backend, ensure_private_dir, prepare_workflow_jobs, JobCacheLayout, JobPrepStatus,
     PrepPolicy,
 };
+use crate::workflow::browser::{resolve_browser_runtime, ResolvedBrowserRuntime};
 use crate::workflow::exec::{
     truncate_output_tail, ExecOptions, FailureKind, JobSession, ResolvedToolSummary, StepOutcome,
     StepRunner, StepStatus, MAX_STEP_OUTPUT_BYTES,
@@ -20,6 +21,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tar::{Archive, EntryType};
@@ -27,11 +29,23 @@ use tempfile::TempDir;
 
 const PYTHON_MOUNT: &str = "/opt/priism/python";
 const NODE_MOUNT: &str = "/opt/priism/node";
+const PLAYWRIGHT_MOUNT: &str = "/opt/priism/playwright";
+const BROWSER_MIN_TASKS_MAX: u32 = 512;
+
+static STEP_UNIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_step_unit_name() -> String {
+    let seq = STEP_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("priism-step-{}-{}", std::process::id(), seq)
+}
 
 const RESERVED_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
     "TMPDIR",
+    "RUNNER_TEMP",
+    "GITHUB_WORKSPACE",
+    "RUNNER_OS",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -50,6 +64,9 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "npm_config_audit",
     "npm_config_fund",
     "npm_config_update_notifier",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+    "LD_LIBRARY_PATH",
 ];
 
 pub struct LinuxStepRunner;
@@ -64,15 +81,23 @@ impl StepRunner for LinuxStepRunner {
         effective_limits: &ResourceLimits,
         options: &ExecOptions,
     ) -> Result<Box<dyn JobSession>, String> {
+        let browser_runtime = if options.browser.enabled {
+            Some(resolve_browser_runtime(&options.browser)?)
+        } else {
+            None
+        };
+
         let job_tmp = tempfile::Builder::new()
             .prefix("priism-job-")
             .tempdir()
             .map_err(|e| format!("Failed to create disposable job temp dir: {e}"))?;
         let work_dir = job_tmp.path().join("work");
         let venv_dir = job_tmp.path().join("venv");
+        let runner_temp_dir = job_tmp.path().join("runner-temp");
         let hosts_file = job_tmp.path().join("hosts");
         ensure_private_dir(&work_dir)?;
         ensure_private_dir(&venv_dir)?;
+        ensure_private_dir(&runner_temp_dir)?;
         fs::write(&hosts_file, "127.0.0.1 localhost\n::1 localhost\n")
             .map_err(|e| format!("Failed to write synthetic /etc/hosts: {e}"))?;
 
@@ -142,11 +167,13 @@ impl StepRunner for LinuxStepRunner {
             _job_tmp: job_tmp,
             work_dir,
             venv_dir,
+            runner_temp_dir,
             hosts_file,
             cache,
             limits: effective_limits.clone(),
             python_tool,
             node_tool,
+            browser_runtime,
             resolved_tools,
             venv_ready: false,
         }))
@@ -157,11 +184,13 @@ struct LinuxJobSession {
     _job_tmp: TempDir,
     work_dir: PathBuf,
     venv_dir: PathBuf,
+    runner_temp_dir: PathBuf,
     hosts_file: PathBuf,
     cache: JobCacheLayout,
     limits: ResourceLimits,
     python_tool: Option<ResolvedTool>,
     node_tool: Option<ResolvedTool>,
+    browser_runtime: Option<ResolvedBrowserRuntime>,
     resolved_tools: Vec<ResolvedToolSummary>,
     venv_ready: bool,
 }
@@ -214,7 +243,13 @@ impl LinuxJobSession {
         let path_env = format!("{tool_bin_dir}:/usr/bin:/bin");
         let step_limits = self.step_limits(remaining_timeout_secs);
 
-        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file);
+        let mut cmd = build_offline_sandbox_cmd(
+            &step_limits,
+            &path_env,
+            &self.hosts_file,
+            &self.runner_temp_dir,
+            None,
+        );
         if !tool.is_system_usr {
             cmd.arg("--ro-bind").arg(&tool.root_dir).arg(tool_mount);
         }
@@ -229,7 +264,7 @@ impl LinuxJobSession {
                 "/tmp",
                 "/bin/sh",
                 "-ec",
-                "mkdir -p /tmp/home /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data && exec \"$1\" -m venv /venv",
+                "mkdir -p /tmp/home /tmp/runner-temp /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data && exec \"$1\" -m venv /venv",
                 "priism-setup-python",
                 &tool_exe,
             ]);
@@ -312,7 +347,13 @@ impl LinuxJobSession {
         let path_env = path_parts.join(":");
 
         let step_limits = self.step_limits(remaining_timeout_secs);
-        let mut cmd = build_offline_sandbox_cmd(&step_limits, &path_env, &self.hosts_file);
+        let mut cmd = build_offline_sandbox_cmd(
+            &step_limits,
+            &path_env,
+            &self.hosts_file,
+            &self.runner_temp_dir,
+            self.browser_runtime.as_ref(),
+        );
 
         // Apply job env then step env, refusing overrides of isolation-critical vars.
         for (k, v) in job.env.iter().chain(step.env.iter()) {
@@ -322,7 +363,6 @@ impl LinuxJobSession {
         }
 
         cmd.args(["--setenv", "CI", "true"]);
-        cmd.args(["--setenv", "GITHUB_WORKSPACE", "/work"]);
 
         if let Some(ref py) = self.python_tool {
             if !py.is_system_usr {
@@ -411,7 +451,7 @@ impl LinuxJobSession {
             cmd.args([
                 "/bin/sh",
                 "-ec",
-                "mkdir -p /tmp/home /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data /tmp/pip-cache && exec /bin/sh -ec \"$1\"",
+                "mkdir -p /tmp/home /tmp/runner-temp /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data /tmp/pip-cache && exec /bin/sh -ec \"$1\"",
                 "priism-step",
                 &run_spec.command,
             ]);
@@ -419,7 +459,7 @@ impl LinuxJobSession {
             cmd.args([
                 "/bin/sh",
                 "-ec",
-                "mkdir -p /tmp/home /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data /tmp/pip-cache && exec /usr/bin/env bash -eo pipefail -c \"$1\"",
+                "mkdir -p /tmp/home /tmp/runner-temp /tmp/xdg-cache /tmp/xdg-config /tmp/xdg-data /tmp/pip-cache && exec /usr/bin/env bash -eo pipefail -c \"$1\"",
                 "priism-step",
                 &run_spec.command,
             ]);
@@ -472,7 +512,15 @@ fn build_offline_sandbox_cmd(
     limits: &ResourceLimits,
     path_env: &str,
     hosts_file: &Path,
+    runner_temp_dir: &Path,
+    browser_runtime: Option<&ResolvedBrowserRuntime>,
 ) -> Command {
+    let unit_name = next_step_unit_name();
+    let tasks_max = if browser_runtime.is_some() {
+        limits.tasks_max.max(BROWSER_MIN_TASKS_MAX)
+    } else {
+        limits.tasks_max
+    };
     let mut cmd = Command::new("systemd-run");
     if std::env::args().nth(1).as_deref() == Some("--worker") {
         cmd.args(["-p", "PartOf=priism-actions.service"]);
@@ -483,10 +531,16 @@ fn build_offline_sandbox_cmd(
         "--wait",
         "--quiet",
         "--collect",
+        "--unit",
+        &unit_name,
+        "-p",
+        "KillMode=control-group",
+        "-p",
+        "TimeoutStopSec=5",
         "-p",
         &format!("RuntimeMaxSec={}", limits.timeout_secs),
         "-p",
-        &format!("TasksMax={}", limits.tasks_max),
+        &format!("TasksMax={tasks_max}"),
         "-p",
         "MemorySwapMax=0",
         "-p",
@@ -495,6 +549,7 @@ fn build_offline_sandbox_cmd(
         &format!("MemoryMax={}M", limits.memory_mib),
         "/usr/bin/bwrap",
         "--unshare-all",
+        "--unshare-pid",
         "--die-with-parent",
         "--new-session",
         "--clearenv",
@@ -507,6 +562,15 @@ fn build_offline_sandbox_cmd(
         "--setenv",
         "TMPDIR",
         "/tmp",
+        "--setenv",
+        "RUNNER_TEMP",
+        "/tmp/runner-temp",
+        "--setenv",
+        "GITHUB_WORKSPACE",
+        "/work",
+        "--setenv",
+        "RUNNER_OS",
+        "Linux",
         "--setenv",
         "XDG_CACHE_HOME",
         "/tmp/xdg-cache",
@@ -535,7 +599,39 @@ fn build_offline_sandbox_cmd(
         "--tmpfs",
         "/tmp",
     ]);
+    cmd.arg("--bind")
+        .arg(runner_temp_dir)
+        .arg("/tmp/runner-temp");
     cmd.arg("--ro-bind").arg(hosts_file).arg("/etc/hosts");
+    if let Some(rt) = browser_runtime {
+        cmd.args(["--tmpfs", "/dev/shm"]);
+        if let Some(ref pw_dir) = rt.playwright_browsers_dir {
+            cmd.arg("--ro-bind").arg(pw_dir).arg(PLAYWRIGHT_MOUNT);
+            cmd.args([
+                "--setenv",
+                "PLAYWRIGHT_BROWSERS_PATH",
+                PLAYWRIGHT_MOUNT,
+                "--setenv",
+                "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+                "1",
+            ]);
+        }
+        if let Some(ref fonts_dir) = rt.system_fonts_dir {
+            cmd.arg("--ro-bind").arg(fonts_dir).arg("/etc/fonts");
+        }
+        if let Some(ref ca_certs) = rt.system_ca_certs {
+            cmd.arg("--ro-bind").arg(ca_certs).arg("/etc/ssl/certs");
+        }
+        if !rt.extra_lib_dirs.is_empty() {
+            let ld_path = rt
+                .extra_lib_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":");
+            cmd.args(["--setenv", "LD_LIBRARY_PATH", &ld_path]);
+        }
+    }
     cmd
 }
 
@@ -1139,6 +1235,8 @@ jobs:
                 tasks_max: 64,
             },
             cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
         };
 
         let result = execute_workflow_plan(&plan, &req, "test/linux", &opts, &LinuxStepRunner);
@@ -1219,6 +1317,8 @@ jobs:
                 tasks_max: 64,
             },
             cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
         };
 
         let result = execute_workflow_plan(&plan, &req, "test/py-venv", &opts, &LinuxStepRunner);
@@ -1250,5 +1350,475 @@ jobs:
         assert!(out.len() <= 100);
         assert!(out.ends_with("END_MARKER"));
         assert!(out.starts_with("[output truncated:"));
+    }
+
+    fn count_proc_cmdline_marker(marker: &str) -> usize {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let cmdline_path = entry.path().join("cmdline");
+            let Ok(bytes) = fs::read(cmdline_path) else {
+                continue;
+            };
+            let cmdline = String::from_utf8_lossy(&bytes);
+            if cmdline.contains(marker) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn browser_sandbox_cmd_raises_tasks_max_and_sets_unit_cleanup_props() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = tmp.path().join("hosts");
+        let runner_temp = tmp.path().join("runner-temp");
+        fs::create_dir_all(&runner_temp).unwrap();
+        fs::write(&hosts, "127.0.0.1 localhost\n::1 localhost\n").unwrap();
+        let limits = ResourceLimits {
+            cpu_cores: 1,
+            memory_mib: 512,
+            timeout_secs: 60,
+            tasks_max: 64,
+        };
+
+        let base_cmd =
+            build_offline_sandbox_cmd(&limits, "/usr/bin:/bin", &hosts, &runner_temp, None);
+        let base_args: Vec<String> = base_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(base_args.contains(&"KillMode=control-group".to_owned()));
+        assert!(base_args.contains(&"TimeoutStopSec=5".to_owned()));
+        assert!(base_args.contains(&"TasksMax=64".to_owned()));
+        assert!(base_args.contains(&"--unshare-pid".to_owned()));
+        assert!(base_args.contains(&"RUNNER_TEMP".to_owned()));
+        assert!(base_args.contains(&"RUNNER_OS".to_owned()));
+        assert!(base_args.contains(&"GITHUB_WORKSPACE".to_owned()));
+        assert!(!base_args.contains(&"/dev/shm".to_owned()));
+        let tmpfs_tmp_idx = base_args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == "/tmp")
+            .expect("missing --tmpfs /tmp");
+        let bind_rt_idx = base_args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--bind"
+                    && w[1] == runner_temp.to_string_lossy()
+                    && w[2] == "/tmp/runner-temp"
+            })
+            .expect("missing --bind <runner-temp> /tmp/runner-temp");
+        assert!(
+            bind_rt_idx > tmpfs_tmp_idx,
+            "--bind /tmp/runner-temp must come after --tmpfs /tmp"
+        );
+        let base_unit_idx = base_args.iter().position(|a| a == "--unit").unwrap();
+        let base_unit = base_args[base_unit_idx + 1].clone();
+        assert!(base_unit.starts_with("priism-step-"));
+
+        let rt = ResolvedBrowserRuntime {
+            playwright_browsers_dir: Some(tmp.path().join("pw")),
+            chromium_executable: None,
+            ffmpeg_path: None,
+            ffmpeg_version: None,
+            system_ca_certs: Some(tmp.path().join("certs")),
+            system_fonts_dir: Some(tmp.path().join("fonts")),
+            extra_lib_dirs: vec![
+                PathBuf::from("/usr/lib/x86_64-linux-gnu/blas"),
+                PathBuf::from("/usr/lib/x86_64-linux-gnu/lapack"),
+            ],
+        };
+        let br_cmd =
+            build_offline_sandbox_cmd(&limits, "/usr/bin:/bin", &hosts, &runner_temp, Some(&rt));
+        let br_args: Vec<String> = br_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(br_args.contains(&"TasksMax=512".to_owned()));
+        assert!(br_args.contains(&"/dev/shm".to_owned()));
+        assert!(br_args.contains(&"PLAYWRIGHT_BROWSERS_PATH".to_owned()));
+        assert!(br_args.contains(&"PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD".to_owned()));
+        assert!(br_args.contains(&"LD_LIBRARY_PATH".to_owned()));
+        let br_unit_idx = br_args.iter().position(|a| a == "--unit").unwrap();
+        let br_unit = br_args[br_unit_idx + 1].clone();
+        assert_ne!(base_unit, br_unit);
+    }
+
+    #[test]
+    fn local_loopback_server_zero_orphans_on_pass_fail_and_timeout() {
+        let resolver = HostToolResolver::new();
+        if resolver.resolve(ToolKind::Python, "3.12").is_err() {
+            return;
+        }
+
+        let cases = [
+            ("pass", "echo DONE_PASS", 15u64),
+            ("fail", "exit 7", 15u64),
+            ("timeout", "sleep 30", 1u64),
+        ];
+
+        for (label, tail_cmd, timeout_secs) in cases {
+            let marker = format!("priism_srv_marker_{}_{}", std::process::id(), label);
+            let yaml = format!(
+                r#"
+name: Loopback-{label}
+on: [push]
+jobs:
+  srv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Start loopback server and check
+        run: |
+          /usr/bin/python3 -c '
+          import http.server, socketserver, sys
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"LOOPBACK_OK")
+              def log_message(self, *args):
+                  pass
+          httpd = socketserver.TCPServer(("127.0.0.1", 0), H)
+          print(httpd.server_address[1], flush=True)
+          httpd.serve_forever()
+          ' {marker} > "$RUNNER_TEMP/port" &
+          for _ in $(seq 1 50); do
+            if [ -s "$RUNNER_TEMP/port" ]; then break; fi
+            sleep 0.05
+          done
+          PORT="$(cat "$RUNNER_TEMP/port")"
+          RESP="$(/usr/bin/python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:$PORT').read().decode())")"
+          test "$RESP" = "LOOPBACK_OK"
+          RESP_LH="$(/usr/bin/python3 -c "import urllib.request; print(urllib.request.urlopen('http://localhost:$PORT').read().decode())")"
+          test "$RESP_LH" = "LOOPBACK_OK"
+          echo "LOOPBACK_VERIFIED"
+          {tail_cmd}
+"#
+            );
+
+            let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", &yaml)]);
+            let cache_dir = tempfile::tempdir().unwrap();
+            let req = SnapshotRequest::GitCommit {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha.clone(),
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            };
+            let plan = parse_workflow_yaml(
+                WorkflowSource::GitSnapshot {
+                    repo_path: repo.path().to_string_lossy().into_owned(),
+                    revision: sha,
+                    workflow_path: ".github/workflows/ci.yml".to_owned(),
+                },
+                &yaml,
+            );
+            let opts = ExecOptions {
+                allow_network_prep: false,
+                limits: ResourceLimits {
+                    cpu_cores: 1,
+                    memory_mib: 512,
+                    timeout_secs,
+                    tasks_max: 64,
+                },
+                cache_root: cache_dir.path().to_path_buf(),
+                selected_jobs: None,
+                browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            };
+
+            let result = execute_workflow_plan(
+                &plan,
+                &req,
+                &format!("test/loopback-{label}"),
+                &opts,
+                &LinuxStepRunner,
+            );
+            let step = &result.jobs[0].steps[1];
+            match label {
+                "pass" => {
+                    assert!(
+                        result.passed,
+                        "expected loopback pass, got:\n{}",
+                        crate::workflow::exec::format_run_text(&result)
+                    );
+                    assert!(step.output.contains("LOOPBACK_VERIFIED"));
+                    assert!(step.output.contains("DONE_PASS"));
+                }
+                "fail" => {
+                    assert!(!result.passed);
+                    assert_eq!(result.failure_kind, Some(FailureKind::Project));
+                    assert_eq!(step.status, StepStatus::Failed);
+                    assert_eq!(step.exit_code, Some(7));
+                    assert!(step.output.contains("LOOPBACK_VERIFIED"));
+                }
+                "timeout" => {
+                    assert!(!result.passed);
+                    assert_eq!(
+                        result.failure_kind,
+                        Some(FailureKind::Runner),
+                        "expected Runner timeout classification, got:\n{}",
+                        crate::workflow::exec::format_run_text(&result)
+                    );
+                    assert_eq!(step.status, StepStatus::RunnerError);
+                }
+                _ => unreachable!(),
+            }
+
+            // Guarantee zero orphan background server processes survive.
+            assert_eq!(
+                count_proc_cmdline_marker(&marker),
+                0,
+                "orphan server process survived {label} case for marker {marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_profile_mounts_ffmpeg_runner_temp_and_privacy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pw_dir = tmp.path().join("pw");
+        let chrome_exe = pw_dir.join("chromium_headless_shell-1260/chrome-linux/headless_shell");
+        fs::create_dir_all(chrome_exe.parent().unwrap()).unwrap();
+        fs::write(&chrome_exe, b"fake-chromium").unwrap();
+
+        let shm_probe_name = format!("priism_shm_probe_{}", std::process::id());
+        let host_shm_probe = PathBuf::from("/dev/shm").join(&shm_probe_name);
+        let check_ffmpeg = if Path::new("/usr/bin/ffmpeg").is_file() {
+            r#"
+          ffmpeg -version | head -n 1 | grep -q "ffmpeg version"
+          echo "FFMPEG_OK"
+"#
+        } else {
+            ""
+        };
+
+        let yaml = format!(
+            r#"
+name: BrowserProfile
+on: [push]
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Verify browser sandbox contract
+        run: |
+          test ! -e /home
+          test ! -e /etc/resolv.conf
+          test "$(wc -l < /proc/net/route)" -le 1
+          test "$RUNNER_OS" = "Linux"
+          test "$GITHUB_WORKSPACE" = "/work"
+          test "$RUNNER_TEMP" = "/tmp/runner-temp"
+          test -d "$RUNNER_TEMP"
+          echo "temp-ok" > "$RUNNER_TEMP/probe.txt"
+          test "$(cat "$RUNNER_TEMP/probe.txt")" = "temp-ok"
+          echo "shm-ok" > "/dev/shm/{shm_probe_name}"
+          test "$(cat "/dev/shm/{shm_probe_name}")" = "shm-ok"
+          test "$PLAYWRIGHT_BROWSERS_PATH" = "/opt/priism/playwright"
+          test "$PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD" = "1"
+          test -f /opt/priism/playwright/chromium_headless_shell-1260/chrome-linux/headless_shell
+          ! touch /opt/priism/playwright/should-fail 2>/dev/null
+          test "$(cat /etc/hosts)" = "$(printf '127.0.0.1 localhost\n::1 localhost')"
+{check_ffmpeg}
+          echo "BROWSER_SANDBOX_OK"
+"#
+        );
+
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", &yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            &yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 30,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig {
+                enabled: true,
+                playwright_browsers_dir: Some(pw_dir),
+                require_ffmpeg: false,
+            },
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &req, "test/browser-profile", &opts, &LinuxStepRunner);
+        assert!(
+            result.passed,
+            "expected browser profile workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        let out = &result.jobs[0].steps[1].output;
+        assert!(out.contains("BROWSER_SANDBOX_OK"));
+        if Path::new("/usr/bin/ffmpeg").is_file() {
+            assert!(out.contains("FFMPEG_OK"));
+        }
+        assert!(
+            !host_shm_probe.exists(),
+            "sandbox /dev/shm leaked onto host at {}",
+            host_shm_probe.display()
+        );
+    }
+
+    #[test]
+    fn browser_profile_missing_dir_fails_as_runner_error() {
+        let yaml = r#"
+name: MissingBrowser
+on: [push]
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - run: echo "SHOULD_NOT_RUN"
+"#;
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 30,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig {
+                enabled: true,
+                playwright_browsers_dir: Some(PathBuf::from("/nonexistent/priism-pw-dir")),
+                require_ffmpeg: false,
+            },
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &req, "test/browser-missing", &opts, &LinuxStepRunner);
+        assert!(!result.passed);
+        assert_eq!(result.failure_kind, Some(FailureKind::Runner));
+        assert!(result.jobs[0].steps[0]
+            .output
+            .contains("Playwright browsers directory"));
+    }
+
+    #[test]
+    fn runner_temp_persists_across_steps_isolated_between_jobs_and_cleaned_up() {
+        let marker_name = format!("handoff-{}.txt", std::process::id());
+        let marker_value = format!("step1-payload-{}", std::process::id());
+        let yaml = format!(
+            r#"
+name: RunnerTempPersistence
+on: [push]
+jobs:
+  producer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Write handoff
+        run: |
+          test "$RUNNER_TEMP" = "/tmp/runner-temp"
+          printf '%s' "{marker_value}" > "$RUNNER_TEMP/{marker_name}"
+      - name: Read handoff
+        run: |
+          test "$(cat "$RUNNER_TEMP/{marker_name}")" = "{marker_value}"
+          echo "HANDOFF_READ_OK"
+  sibling:
+    runs-on: ubuntu-latest
+    needs: [producer]
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - name: Confirm isolated runner temp
+        run: |
+          test ! -e "$RUNNER_TEMP/{marker_name}"
+          echo "SIBLING_ISOLATED_OK"
+"#
+        );
+
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", &yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            &yaml,
+        );
+        let opts = ExecOptions {
+            allow_network_prep: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 30,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
+        };
+
+        let result =
+            execute_workflow_plan(&plan, &req, "test/runner-temp", &opts, &LinuxStepRunner);
+        assert!(
+            result.passed,
+            "expected multi-step $RUNNER_TEMP workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        let producer = result.jobs.iter().find(|j| j.job_id == "producer").unwrap();
+        assert!(producer.steps[2].output.contains("HANDOFF_READ_OK"));
+        let sibling = result.jobs.iter().find(|j| j.job_id == "sibling").unwrap();
+        assert!(sibling.steps[1].output.contains("SIBLING_ISOLATED_OK"));
+
+        let leaked: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("priism-job-"))
+                    && p.join("runner-temp").join(&marker_name).exists()
+            })
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "runner-temp leaked after job completion: {leaked:?}"
+        );
     }
 }

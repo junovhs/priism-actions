@@ -15,6 +15,8 @@ fn execute_workflow_request(
     cache_root: PathBuf,
     limits: ResourceLimits,
     allow_network_prep: bool,
+    selected_jobs: Option<Vec<String>>,
+    browser: crate::workflow::browser::BrowserProfileConfig,
     step_runner: &dyn StepRunner,
 ) -> Result<Run> {
     if let Err(e) = limits.validate() {
@@ -38,7 +40,32 @@ fn execute_workflow_request(
             });
         }
     };
-    if !plan.launchable {
+    if let Some(selected) = selected_jobs.as_deref() {
+        let mut errors = Vec::new();
+        if selected.is_empty() {
+            errors.push("No jobs selected for execution.".to_owned());
+        } else {
+            for id in selected {
+                match plan.jobs.iter().find(|j| j.id == *id) {
+                    Some(job) if job.launchable => {}
+                    Some(job) => {
+                        errors.push(format!("Selected job '{}' is not launchable.", job.id))
+                    }
+                    None => errors.push(format!("Unknown selected job '{id}'.")),
+                }
+            }
+        }
+        if !errors.is_empty() {
+            let diag = crate::workflow::render::format_plan_text(&plan);
+            return Ok(Run {
+                sha: sha.into(),
+                stage: Stage::Setup,
+                passed: false,
+                log: format!("{}\n{diag}", errors.join("\n")),
+                workflow: None,
+            });
+        }
+    } else if !plan.launchable {
         let diag = crate::workflow::render::format_plan_text(&plan);
         return Ok(Run {
             sha: sha.into(),
@@ -52,6 +79,8 @@ fn execute_workflow_request(
         allow_network_prep,
         limits,
         cache_root,
+        selected_jobs,
+        browser,
     };
     let result = execute_workflow_plan(&plan, req, scope, &options, step_runner);
     let log = format_run_text(&result);
@@ -152,6 +181,8 @@ fn run_trusted_linux_tarball(
         root().join("workflow-cache"),
         limits,
         false,
+        None,
+        crate::workflow::browser::BrowserProfileConfig::default(),
         step_runner,
     )
 }
@@ -197,6 +228,8 @@ fn execute_item_with_runner(
             cache_root,
             limits,
             snapshot.allow_network_prep,
+            snapshot.selected_jobs.clone(),
+            snapshot.browser.clone().unwrap_or_default(),
             step_runner,
         );
     }
@@ -492,6 +525,8 @@ mod tests {
             cache_dir: None,
             allow_network_prep: false,
             limits: None,
+            selected_jobs: None,
+            browser: None,
         };
 
         let open_calls = Arc::new(AtomicUsize::new(0));

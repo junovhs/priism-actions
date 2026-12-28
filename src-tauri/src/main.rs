@@ -946,7 +946,7 @@ fn run_workflow_prep_cli(args: &[String]) -> i32 {
 }
 
 fn workflow_run_usage() -> &'static str {
-    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--approve] [--allow-network] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
+    "Usage: priism-actions --workflow-run --git <REPO> <REV> [--workflow <PATH>] [--job <ID>]... [--browser-profile] [--playwright-dir <DIR>] [--approve] [--allow-network] [--state-dir <DIR>] [--cache-dir <DIR>] [--cpu <N>] [--memory-mib <M>] [--timeout-secs <S>] [--json]"
 }
 
 struct WorkflowRunArgs {
@@ -954,6 +954,8 @@ struct WorkflowRunArgs {
     repo_path: String,
     revision: String,
     workflow_path: String,
+    selected_jobs: Option<Vec<String>>,
+    browser: workflow::browser::BrowserProfileConfig,
     approve: bool,
     allow_network: bool,
     state_dir: Option<std::path::PathBuf>,
@@ -965,6 +967,9 @@ struct WorkflowRunArgs {
 fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
     let mut repo_rev: Option<(String, String)> = None;
     let mut workflow_path: Option<String> = None;
+    let mut selected_jobs: Vec<String> = Vec::new();
+    let mut browser_profile = false;
+    let mut playwright_dir: Option<std::path::PathBuf> = None;
     let mut approve = false;
     let mut allow_network = false;
     let mut state_dir: Option<std::path::PathBuf> = None;
@@ -1005,6 +1010,45 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
                     format!("Missing <PATH> after --workflow.\n{}", workflow_run_usage())
                 })?;
                 workflow_path = Some(path.clone());
+                i += 2;
+            }
+            "--job" => {
+                let id = args.get(i + 1).ok_or_else(|| {
+                    format!("Missing <ID> after --job.\n{}", workflow_run_usage())
+                })?;
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(format!("Empty <ID> after --job.\n{}", workflow_run_usage()));
+                }
+                if !selected_jobs.iter().any(|existing| existing == trimmed) {
+                    selected_jobs.push(trimmed.to_owned());
+                }
+                i += 2;
+            }
+            "--browser-profile" => {
+                if browser_profile {
+                    return Err(format!(
+                        "Duplicate --browser-profile flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                browser_profile = true;
+                i += 1;
+            }
+            "--playwright-dir" => {
+                if playwright_dir.is_some() {
+                    return Err(format!(
+                        "Duplicate --playwright-dir flag.\n{}",
+                        workflow_run_usage()
+                    ));
+                }
+                let dir = args.get(i + 1).ok_or_else(|| {
+                    format!(
+                        "Missing <DIR> after --playwright-dir.\n{}",
+                        workflow_run_usage()
+                    )
+                })?;
+                playwright_dir = Some(std::path::PathBuf::from(dir));
                 i += 2;
             }
             "--approve" => {
@@ -1135,11 +1179,24 @@ fn parse_workflow_run_args(args: &[String]) -> Result<WorkflowRunArgs> {
         workflow_path: workflow_path.clone(),
     };
 
+    let browser = workflow::browser::BrowserProfileConfig {
+        enabled: browser_profile || playwright_dir.is_some(),
+        playwright_browsers_dir: playwright_dir,
+        require_ffmpeg: false,
+    };
+    let selected_jobs = if selected_jobs.is_empty() {
+        None
+    } else {
+        Some(selected_jobs)
+    };
+
     Ok(WorkflowRunArgs {
         request,
         repo_path,
         revision,
         workflow_path,
+        selected_jobs,
+        browser,
         approve,
         allow_network,
         state_dir,
@@ -1166,7 +1223,33 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
         }
     };
 
-    if !plan.launchable {
+    let selection_errors: Vec<String> = match parsed.selected_jobs.as_deref() {
+        Some(selected) => {
+            let mut errs = Vec::new();
+            for id in selected {
+                match plan.jobs.iter().find(|j| j.id == *id) {
+                    Some(job) if job.launchable => {}
+                    Some(job) => errs.push(format!("Selected job '{}' is not launchable.", job.id)),
+                    None => errs.push(format!("Unknown selected job '{id}'.")),
+                }
+            }
+            errs
+        }
+        None => {
+            if !plan.launchable {
+                vec!["Workflow is not launchable.".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+
+    if !selection_errors.is_empty() {
+        if parsed.selected_jobs.is_some() {
+            for msg in &selection_errors {
+                eprintln!("{msg}");
+            }
+        }
         let rendered = if parsed.json {
             match workflow::render::format_plan_json(&plan) {
                 Ok(out) => out,
@@ -1234,6 +1317,8 @@ fn run_workflow_run_cli(args: &[String]) -> i32 {
             .map(|p| p.to_string_lossy().into_owned()),
         allow_network_prep: parsed.allow_network,
         limits: Some(parsed.limits),
+        selected_jobs: parsed.selected_jobs,
+        browser: parsed.browser.enabled.then_some(parsed.browser),
     };
 
     let repo = match board.enqueue_local_snapshot(snapshot, timestamp) {
@@ -2024,6 +2109,8 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
             allow_network_prep: parsed.allow_network,
             limits: parsed.limits.clone(),
             cache_root,
+            selected_jobs: None,
+            browser: workflow::browser::BrowserProfileConfig::default(),
         };
         let step_runner = isolation::default_step_runner();
         Some((options, step_runner, lock))
