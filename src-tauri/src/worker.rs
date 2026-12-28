@@ -52,6 +52,8 @@ fn execute_workflow_request(
         allow_network_prep,
         limits,
         cache_root,
+        selected_jobs: None,
+        browser: crate::workflow::browser::BrowserProfileConfig::default(),
     };
     let result = execute_workflow_plan(&plan, req, scope, &options, step_runner);
     let log = format_run_text(&result);

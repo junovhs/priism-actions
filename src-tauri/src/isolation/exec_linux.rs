@@ -1139,6 +1139,8 @@ jobs:
                 tasks_max: 64,
             },
             cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
         };
 
         let result = execute_workflow_plan(&plan, &req, "test/linux", &opts, &LinuxStepRunner);
@@ -1219,6 +1221,8 @@ jobs:
                 tasks_max: 64,
             },
             cache_root: cache_dir.path().to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
         };
 
         let result = execute_workflow_plan(&plan, &req, "test/py-venv", &opts, &LinuxStepRunner);

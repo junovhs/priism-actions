@@ -1,6 +1,6 @@
 use super::{
-    actions, sha256_hex, Diagnostic, DiagnosticCode, HostOs, JobPlan, RunDefaults, RunSpec,
-    RunnerSpec, Severity, StepKind, StepPlan, ToolSetupSpec, TriggerFilters, TriggerSpec,
+    actions, sha256_hex, ConcurrencySpec, Diagnostic, DiagnosticCode, HostOs, JobPlan, RunDefaults,
+    RunSpec, RunnerSpec, Severity, StepKind, StepPlan, ToolSetupSpec, TriggerFilters, TriggerSpec,
     WorkflowPlan, WorkflowSource, WORKFLOW_SCHEMA_VERSION,
 };
 use std::collections::BTreeMap;
@@ -66,6 +66,7 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
     let mut permissions = BTreeMap::new();
     let mut env = BTreeMap::new();
     let mut defaults = RunDefaults::default();
+    let mut concurrency: Option<ConcurrencySpec> = None;
     let mut jobs_node: Option<&Yaml> = None;
 
     for (k, v) in root {
@@ -123,14 +124,7 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
                 jobs_node = Some(v);
             }
             "concurrency" => {
-                push_error(
-                    &mut diagnostics,
-                    DiagnosticCode::UnsupportedFeature,
-                    "concurrency",
-                    None,
-                    None,
-                    "Unsupported workflow feature 'concurrency'.",
-                );
+                concurrency = parse_concurrency(v, "concurrency", &mut diagnostics);
             }
             other => {
                 push_error(
@@ -233,6 +227,7 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
         permissions,
         env,
         defaults,
+        concurrency,
         jobs,
         diagnostics,
         launchable,
@@ -253,10 +248,136 @@ fn empty_plan(
         permissions: BTreeMap::new(),
         env: BTreeMap::new(),
         defaults: RunDefaults::default(),
+        concurrency: None,
         jobs: Vec::new(),
         diagnostics,
         launchable: false,
     }
+}
+
+fn push_warning(
+    diagnostics: &mut Vec<Diagnostic>,
+    code: DiagnosticCode,
+    path: &str,
+    job_id: Option<&str>,
+    step_index: Option<usize>,
+    message: &str,
+) {
+    diagnostics.push(Diagnostic {
+        severity: Severity::Warning,
+        code,
+        path: path.to_string(),
+        job_id: job_id.map(str::to_string),
+        step_index,
+        message: message.to_string(),
+    });
+}
+
+fn parse_concurrency(
+    node: &Yaml,
+    path: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ConcurrencySpec> {
+    let spec = match node {
+        Yaml::String(_) | Yaml::Integer(_) | Yaml::Real(_) | Yaml::Boolean(_) => {
+            let group = scalar_to_string(node)?;
+            Some(ConcurrencySpec {
+                group,
+                cancel_in_progress: None,
+            })
+        }
+        Yaml::Hash(map) => {
+            let mut group: Option<String> = None;
+            let mut cancel_in_progress: Option<String> = None;
+            for (k, v) in map {
+                let Some(key) = scalar_key_to_string(k) else {
+                    push_error(
+                        diagnostics,
+                        DiagnosticCode::InvalidStructure,
+                        path,
+                        None,
+                        None,
+                        "Concurrency mapping keys must be scalar strings.",
+                    );
+                    continue;
+                };
+                let field_path = format!("{path}.{key}");
+                match key.as_str() {
+                    "group" => match scalar_to_string(v) {
+                        Some(s) => group = Some(s),
+                        None => push_error(
+                            diagnostics,
+                            DiagnosticCode::InvalidValue,
+                            &field_path,
+                            None,
+                            None,
+                            "Concurrency 'group' must be a scalar value.",
+                        ),
+                    },
+                    "cancel-in-progress" => match scalar_to_string(v) {
+                        Some(s) => cancel_in_progress = Some(s),
+                        None => push_error(
+                            diagnostics,
+                            DiagnosticCode::InvalidValue,
+                            &field_path,
+                            None,
+                            None,
+                            "Concurrency 'cancel-in-progress' must be a scalar value.",
+                        ),
+                    },
+                    other => push_error(
+                        diagnostics,
+                        DiagnosticCode::UnsupportedFeature,
+                        &field_path,
+                        None,
+                        None,
+                        &format!("Unsupported concurrency key '{other}'."),
+                    ),
+                }
+            }
+            match group {
+                Some(group) => Some(ConcurrencySpec {
+                    group,
+                    cancel_in_progress,
+                }),
+                None => {
+                    push_error(
+                        diagnostics,
+                        DiagnosticCode::MissingRequiredField,
+                        &format!("{path}.group"),
+                        None,
+                        None,
+                        "Concurrency mapping is missing required 'group' field.",
+                    );
+                    None
+                }
+            }
+        }
+        _ => {
+            push_error(
+                diagnostics,
+                DiagnosticCode::InvalidStructure,
+                path,
+                None,
+                None,
+                "Workflow 'concurrency' must be a scalar string or mapping.",
+            );
+            None
+        }
+    };
+
+    if spec.is_some() {
+        push_warning(
+            diagnostics,
+            DiagnosticCode::UnsupportedFeature,
+            path,
+            None,
+            None,
+            "Workflow 'concurrency' is parsed for planning but not enforced during local runs.",
+        );
+    }
+
+    spec
 }
 
 fn push_error(
@@ -2256,5 +2377,104 @@ jobs:
         assert_eq!(shell_errors[0].path, "defaults.run.shell");
         assert_eq!(shell_errors[0].job_id, None);
         assert_eq!(shell_errors[0].step_index, None);
+    }
+
+    #[test]
+    fn parses_top_level_concurrency_string_and_mapping_with_non_blocking_warning() {
+        let yaml_string = r#"
+name: ConcStr
+on: push
+concurrency: ci-main
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#;
+        let plan = parse_workflow_yaml(inline(), yaml_string);
+        assert!(plan.launchable, "diagnostics: {:?}", plan.diagnostics);
+        assert!(plan.jobs[0].launchable);
+        assert_eq!(
+            plan.concurrency,
+            Some(ConcurrencySpec {
+                group: "ci-main".to_owned(),
+                cancel_in_progress: None,
+            })
+        );
+        assert!(plan.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warning
+                && d.code == DiagnosticCode::UnsupportedFeature
+                && d.path == "concurrency"
+        }));
+
+        let yaml_map = r#"
+name: ConcMap
+on: push
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#;
+        let plan_map = parse_workflow_yaml(inline(), yaml_map);
+        assert!(
+            plan_map.launchable,
+            "diagnostics: {:?}",
+            plan_map.diagnostics
+        );
+        assert!(plan_map.jobs[0].launchable);
+        assert_eq!(
+            plan_map.concurrency,
+            Some(ConcurrencySpec {
+                group: "${{ github.workflow }}-${{ github.ref }}".to_owned(),
+                cancel_in_progress: Some("true".to_owned()),
+            })
+        );
+        assert!(plan_map.diagnostics.iter().any(|d| {
+            d.severity == Severity::Warning
+                && d.code == DiagnosticCode::UnsupportedFeature
+                && d.path == "concurrency"
+        }));
+    }
+
+    #[test]
+    fn concurrency_keeps_app_launchable_while_deploy_with_secrets_stays_blocked() {
+        let yaml = r#"
+name: MultiJob
+on: push
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - run: echo check
+  deploy:
+    runs-on: ubuntu-latest
+    needs: [app]
+    environment: production
+    permissions:
+      contents: write
+    env:
+      API_TOKEN: ${{ secrets.API_TOKEN }}
+      TARGET_URL: ${{ vars.TARGET_URL }}
+    steps:
+      - run: echo publish
+"#;
+        let plan = parse_workflow_yaml(inline(), yaml);
+        assert!(!plan.launchable);
+        let app = plan.jobs.iter().find(|j| j.id == "app").unwrap();
+        let deploy = plan.jobs.iter().find(|j| j.id == "deploy").unwrap();
+        assert!(app.launchable, "diagnostics: {:?}", plan.diagnostics);
+        assert!(!deploy.launchable);
+        assert!(plan
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.job_id.as_deref() == Some("deploy")));
     }
 }

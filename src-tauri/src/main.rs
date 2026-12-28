@@ -2024,6 +2024,8 @@ fn run_workflow_replay_cli(args: &[String]) -> i32 {
             allow_network_prep: parsed.allow_network,
             limits: parsed.limits.clone(),
             cache_root,
+            selected_jobs: None,
+            browser: workflow::browser::BrowserProfileConfig::default(),
         };
         let step_runner = isolation::default_step_runner();
         Some((options, step_runner, lock))
