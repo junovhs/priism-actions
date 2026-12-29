@@ -259,33 +259,130 @@ fn load_from_archive(archive_path: &str, workflow_path: &str) -> Result<LoadedWo
     load_workflow_from_tar_gz(file, archive_path, &workflow_path)
 }
 
-/// Every workflow file in a GitHub source archive, in name order.
-#[cfg(windows)]
-pub fn archive_workflow_paths(archive: &Path) -> Result<Vec<String>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveInspection {
+    pub has_priism_script: bool,
+    pub workflow_paths: Vec<String>,
+}
+
+/// Inspect a `.tar.gz` source archive in a single pass, enforcing `MAX_ARCHIVE_EXPANDED_BYTES`.
+///
+/// Handles both GitHub's single top-level `<owner>-<repo>-<sha>/` prefix and unprefixed archives.
+/// Detects root-level `priism-actions.sh` and collects sorted, validated
+/// `.github/workflows/*.{yml,yaml}` entries (direct children only).
+pub fn inspect_archive(archive: &Path) -> Result<ArchiveInspection, String> {
     let fail = |e: std::io::Error| format!("Failed to read the source archive: {e}");
     let file = File::open(archive).map_err(fail)?;
-    let mut tar = tar::Archive::new(GzDecoder::new(file).take(MAX_ARCHIVE_EXPANDED_BYTES));
-    let mut found = std::collections::BTreeSet::new();
-    for entry in tar.entries().map_err(fail)? {
-        let entry = entry.map_err(fail)?;
-        if !entry.header().entry_type().is_file() {
-            continue;
+    inspect_archive_reader(file, MAX_ARCHIVE_EXPANDED_BYTES)
+}
+
+fn inspect_archive_reader(input: impl Read, max_bytes: u64) -> Result<ArchiveInspection, String> {
+    let fail = |e: std::io::Error| format!("Failed to read the source archive: {e}");
+    let mut tar = tar::Archive::new(GzDecoder::new(input).take(max_bytes));
+    let mut common_prefix: Option<Option<String>> = None;
+    let mut direct_has_script = false;
+    let mut prefixed_scripts: Vec<String> = Vec::new();
+    let mut direct_workflows = std::collections::BTreeSet::new();
+    let mut prefixed_workflows: Vec<(String, String)> = Vec::new();
+
+    let mut tar_err: Option<String> = None;
+    match tar.entries() {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        tar_err = Some(fail(e));
+                        break;
+                    }
+                };
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let entry_path = match entry.path() {
+                    Ok(path) => path,
+                    Err(e) => {
+                        tar_err = Some(fail(e));
+                        break;
+                    }
+                };
+                let Some(rel_path) = normalize_tar_entry_path(&entry_path) else {
+                    common_prefix = Some(None);
+                    continue;
+                };
+
+                let first_dir = rel_path.split_once('/').map(|(first, _)| first);
+                common_prefix = match (&common_prefix, first_dir) {
+                    (None, Some(first)) => Some(Some(first.to_owned())),
+                    (None, None) => Some(None),
+                    (Some(Some(existing)), Some(first)) if existing == first => {
+                        Some(Some(existing.clone()))
+                    }
+                    _ => Some(None),
+                };
+
+                if rel_path == "priism-actions.sh" {
+                    direct_has_script = true;
+                } else if is_direct_workflow_file(&rel_path) {
+                    direct_workflows.insert(validate_workflow_path(&rel_path)?);
+                } else if let Some((prefix, rest)) = rel_path.split_once('/') {
+                    if rest == "priism-actions.sh" {
+                        prefixed_scripts.push(prefix.to_owned());
+                    } else if is_direct_workflow_file(rest) {
+                        prefixed_workflows.push((prefix.to_owned(), validate_workflow_path(rest)?));
+                    }
+                }
+            }
         }
-        let Some(path) = normalize_tar_entry_path(&entry.path().map_err(fail)?) else {
-            continue;
-        };
-        // GitHub puts the whole project inside one folder.
-        let Some((_, path)) = path.split_once('/') else {
-            continue;
-        };
-        let is_workflow = path.strip_prefix(".github/workflows/").is_some_and(|name| {
-            !name.contains('/') && (name.ends_with(".yml") || name.ends_with(".yaml"))
-        });
-        if is_workflow {
-            found.insert(validate_workflow_path(path)?);
+        Err(e) => tar_err = Some(fail(e)),
+    }
+
+    let mut stream = tar.into_inner();
+    if tar_err.is_none() {
+        if let Err(e) = std::io::copy(&mut stream, &mut std::io::sink()) {
+            tar_err = Some(fail(e));
         }
     }
-    Ok(found.into_iter().collect())
+    if stream.limit() == 0 {
+        return Err(format!(
+            "Archive reaches the {max_bytes} byte expanded size limit."
+        ));
+    }
+    if let Some(e) = tar_err {
+        return Err(e);
+    }
+
+    let has_priism_script;
+    let workflow_paths = if let Some(Some(prefix)) = common_prefix {
+        has_priism_script =
+            direct_has_script || prefixed_scripts.iter().any(|p| p == &prefix);
+        let mut set = direct_workflows;
+        for (p, wf) in prefixed_workflows {
+            if p == prefix {
+                set.insert(wf);
+            }
+        }
+        set.into_iter().collect()
+    } else {
+        has_priism_script = direct_has_script;
+        direct_workflows.into_iter().collect()
+    };
+
+    Ok(ArchiveInspection {
+        has_priism_script,
+        workflow_paths,
+    })
+}
+
+fn is_direct_workflow_file(path: &str) -> bool {
+    path.strip_prefix(".github/workflows/").is_some_and(|name| {
+        !name.contains('/') && (name.ends_with(".yml") || name.ends_with(".yaml"))
+    })
+}
+
+/// Every workflow file in a GitHub source archive, in name order.
+pub fn archive_workflow_paths(archive: &Path) -> Result<Vec<String>, String> {
+    inspect_archive(archive).map(|inspection| inspection.workflow_paths)
 }
 
 fn normalize_tar_entry_path(path: &Path) -> Option<String> {
@@ -675,5 +772,65 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.content, yaml);
         assert_eq!(loaded.sha256, sha256_hex(yaml.as_bytes()));
+    }
+
+    #[test]
+    fn inspect_archive_handles_prefixes_workflows_scripts_and_bombs() {
+        let dir = tempdir().unwrap();
+
+        // Prefixed archive with multiple .yml/.yaml, nested workflow (ignored), and priism-actions.sh.
+        let prefixed_path = dir.path().join("prefixed.tar.gz");
+        let prefixed = build_tar_gz(&[
+            ("owner-repo-123/priism-actions.sh", b"#!/bin/sh\n"),
+            ("owner-repo-123/.github/workflows/z.yaml", b"on: push\n"),
+            ("owner-repo-123/.github/workflows/a.yml", b"on: push\n"),
+            (
+                "owner-repo-123/.github/workflows/nested/ignored.yml",
+                b"on: push\n",
+            ),
+            ("owner-repo-123/.github/workflows/notes.txt", b"nope"),
+        ]);
+        fs::write(&prefixed_path, &prefixed).unwrap();
+        let info = inspect_archive(&prefixed_path).unwrap();
+        assert!(info.has_priism_script);
+        assert_eq!(
+            info.workflow_paths,
+            vec![
+                ".github/workflows/a.yml".to_owned(),
+                ".github/workflows/z.yaml".to_owned()
+            ]
+        );
+        assert_eq!(
+            archive_workflow_paths(&prefixed_path).unwrap(),
+            info.workflow_paths
+        );
+
+        // Unprefixed archive without priism-actions.sh.
+        let unprefixed_path = dir.path().join("unprefixed.tar.gz");
+        let unprefixed = build_tar_gz(&[
+            (".github/workflows/build.yaml", b"on: push\n"),
+            (".github/workflows/sub/skip.yml", b"on: push\n"),
+        ]);
+        fs::write(&unprefixed_path, &unprefixed).unwrap();
+        let info = inspect_archive(&unprefixed_path).unwrap();
+        assert!(!info.has_priism_script);
+        assert_eq!(
+            info.workflow_paths,
+            vec![".github/workflows/build.yaml".to_owned()]
+        );
+
+        // Mixed top-level directories must not strip prefix.
+        let mixed = build_tar_gz(&[
+            ("a/priism-actions.sh", b"#!/bin/sh\n"),
+            ("a/.github/workflows/ci.yml", b"on: push\n"),
+            ("b/README.md", b"other"),
+        ]);
+        let info = inspect_archive_reader(mixed.as_slice(), MAX_ARCHIVE_EXPANDED_BYTES).unwrap();
+        assert!(!info.has_priism_script);
+        assert!(info.workflow_paths.is_empty());
+
+        // Oversize expanded archive rejected when limit reaches 0.
+        let err = inspect_archive_reader(unprefixed.as_slice(), 128).unwrap_err();
+        assert!(err.contains("expanded size limit"), "{err}");
     }
 }
