@@ -1,9 +1,314 @@
 //! OS-independent toolchain version parsing and host tool discovery for Python, Node, Rust, Go, uv, and CLI tools.
 
+use crate::workflow::deps;
+use crate::workflow::snapshot::SnapshotRequest;
+use crate::workflow::{HostOs, StepKind, ToolSetupSpec, WorkflowPlan, WorkflowSource};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub name: Option<String>,
+    pub host_os: HostOs,
+    pub launchable: bool,
+    pub needs: Vec<String>,
+    pub routed_local: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSummary {
+    pub path: String,
+    pub name: Option<String>,
+    pub launchable: bool,
+    pub triggers: Vec<String>,
+    pub routed_local: Vec<String>,
+    pub jobs: Vec<JobSummary>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCheckItem {
+    pub job_id: String,
+    pub kind: ToolKind,
+    pub requested: String,
+    pub resolved_version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellCheckItem {
+    pub job_id: String,
+    pub shell: String,
+    pub available: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightReport {
+    pub host_os: HostOs,
+    pub workflow_path: String,
+    pub ready: bool,
+    pub host_runnable_jobs: Vec<String>,
+    pub tools: Vec<ToolCheckItem>,
+    pub shells: Vec<ShellCheckItem>,
+    pub jail_unavailable_reason: Option<String>,
+}
+
+pub trait HostEnvironmentCheck {
+    fn host_os(&self) -> HostOs;
+    fn check_shell(&self, shell: &str, jailed: bool) -> Result<(), String>;
+    fn check_jail(&self) -> Option<String>;
+}
+
+/// The jobs this computer can finish: target-OS jobs (respecting `default_job_selection`)
+/// whose `needs` dependencies are all also runnable on this host.
+pub fn host_runnable_jobs(plan: &WorkflowPlan, target_os: HostOs) -> Vec<String> {
+    let mut jobs: Vec<&crate::workflow::JobPlan> = plan
+        .jobs
+        .iter()
+        .filter(|job| job.runner.host_os == target_os)
+        .collect();
+    if let Some(moved) = plan.default_job_selection() {
+        jobs.retain(|job| moved.contains(&job.id));
+    }
+    loop {
+        let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+        jobs.retain(|job| job.needs.iter().all(|need| ids.contains(need)));
+        if jobs.len() == ids.len() {
+            return ids;
+        }
+    }
+}
+
+fn workflow_path_from_source(source: &WorkflowSource) -> String {
+    match source {
+        WorkflowSource::GitSnapshot { workflow_path, .. }
+        | WorkflowSource::Archive { workflow_path, .. }
+        | WorkflowSource::Inline { workflow_path } => workflow_path.clone(),
+        WorkflowSource::File { path } => path.clone(),
+    }
+}
+
+/// Checks tools, shells, and sandbox availability for target jobs in a workflow plan.
+/// Executes zero workflow code; optional `go-version-file` reads use `deps::read_snapshot_file`.
+pub fn preflight_workflow(
+    plan: &WorkflowPlan,
+    req: Option<&SnapshotRequest>,
+    selected_jobs: Option<&[String]>,
+    jailed: bool,
+    resolver: &dyn ToolResolver,
+    host: &dyn HostEnvironmentCheck,
+) -> PreflightReport {
+    let host_os = host.host_os();
+    let runnable = host_runnable_jobs(plan, host_os);
+    let jail_unavailable_reason = if jailed { host.check_jail() } else { None };
+
+    let mut tools = Vec::new();
+    let mut shells = Vec::new();
+    let mut seen_tools: HashSet<(String, ToolKind, String)> = HashSet::new();
+    let mut seen_shells: HashSet<(String, String)> = HashSet::new();
+
+    for job in &plan.jobs {
+        if !runnable.contains(&job.id) {
+            continue;
+        }
+        if let Some(selected) = selected_jobs {
+            if !selected.contains(&job.id) {
+                continue;
+            }
+        }
+
+        let has_setup_python = job
+            .tool_setups
+            .iter()
+            .any(|spec| matches!(spec, ToolSetupSpec::Python(_)));
+
+        let mut record_tool =
+            |kind: ToolKind, requested: &str, outcome: Result<String, String>| {
+                let key = (job.id.clone(), kind, requested.to_owned());
+                if !seen_tools.insert(key) {
+                    return;
+                }
+                match outcome {
+                    Ok(ver) => tools.push(ToolCheckItem {
+                        job_id: job.id.clone(),
+                        kind,
+                        requested: requested.to_owned(),
+                        resolved_version: Some(ver),
+                        error: None,
+                    }),
+                    Err(err) => tools.push(ToolCheckItem {
+                        job_id: job.id.clone(),
+                        kind,
+                        requested: requested.to_owned(),
+                        resolved_version: None,
+                        error: Some(err),
+                    }),
+                }
+            };
+
+        for setup in &job.tool_setups {
+            match setup {
+                ToolSetupSpec::Python(s) => {
+                    let res = resolver
+                        .resolve(ToolKind::Python, &s.python_version)
+                        .map(|r| r.resolved_version);
+                    record_tool(ToolKind::Python, &s.python_version, res);
+                }
+                ToolSetupSpec::Node(s) => {
+                    let res = resolver
+                        .resolve(ToolKind::Node, &s.node_version)
+                        .map(|r| r.resolved_version);
+                    record_tool(ToolKind::Node, &s.node_version, res);
+                }
+                ToolSetupSpec::Rust(s) => {
+                    let res = resolver
+                        .resolve(ToolKind::Rust, &s.toolchain)
+                        .map(|r| r.resolved_version);
+                    record_tool(ToolKind::Rust, &s.toolchain, res);
+                }
+                ToolSetupSpec::Go(s) => {
+                    if let Some(ver) = s
+                        .go_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let res = resolver
+                            .resolve(ToolKind::Go, ver)
+                            .map(|r| r.resolved_version);
+                        record_tool(ToolKind::Go, ver, res);
+                    } else if let Some(rel_file) = s
+                        .go_version_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let parsed = match req {
+                            Some(snapshot_req) => deps::read_snapshot_file(snapshot_req, rel_file)
+                                .and_then(|bytes| {
+                                    String::from_utf8(bytes).map_err(|e| {
+                                        format!(
+                                            "go-version-file '{rel_file}' is not valid UTF-8: {e}"
+                                        )
+                                    })
+                                })
+                                .and_then(|content| {
+                                    parse_go_version_file(&content).map_err(|e| {
+                                        format!(
+                                            "Failed to parse go-version-file '{rel_file}': {e}"
+                                        )
+                                    })
+                                }),
+                            None => Err(format!(
+                                "Cannot read go-version-file '{rel_file}' without a workflow snapshot."
+                            )),
+                        };
+                        match parsed {
+                            Ok(ver) => {
+                                let res = resolver
+                                    .resolve(ToolKind::Go, &ver)
+                                    .map(|r| r.resolved_version);
+                                record_tool(ToolKind::Go, &ver, res);
+                            }
+                            Err(err) => {
+                                record_tool(ToolKind::Go, rel_file, Err(err));
+                            }
+                        }
+                    } else {
+                        let res = resolver
+                            .resolve(ToolKind::Go, "any")
+                            .map(|r| r.resolved_version);
+                        record_tool(ToolKind::Go, "any", res);
+                    }
+                }
+                ToolSetupSpec::Uv(s) => {
+                    let uv_ver = s
+                        .version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("latest");
+                    let res = resolver
+                        .resolve(ToolKind::Uv, uv_ver)
+                        .map(|r| r.resolved_version);
+                    record_tool(ToolKind::Uv, uv_ver, res);
+                    if !has_setup_python {
+                        if let Some(py_ver) = s
+                            .python_version
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                        {
+                            let py_res = resolver
+                                .resolve(ToolKind::Python, py_ver)
+                                .map(|r| r.resolved_version);
+                            record_tool(ToolKind::Python, py_ver, py_res);
+                        }
+                    }
+                }
+                ToolSetupSpec::InstallTools(s) => {
+                    for req_tool in &s.tools {
+                        let requested = match req_tool
+                            .version
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                        {
+                            Some(v) => format!("{}@{v}", req_tool.name),
+                            None => req_tool.name.clone(),
+                        };
+                        let res = resolver
+                            .resolve(ToolKind::CliTool, &requested)
+                            .map(|r| r.resolved_version);
+                        record_tool(ToolKind::CliTool, &requested, res);
+                    }
+                }
+            }
+        }
+
+        for step in &job.steps {
+            if let StepKind::Run(run) = &step.kind {
+                let shell_key = (job.id.clone(), run.shell.clone());
+                if !seen_shells.insert(shell_key) {
+                    continue;
+                }
+                match host.check_shell(&run.shell, jailed) {
+                    Ok(()) => shells.push(ShellCheckItem {
+                        job_id: job.id.clone(),
+                        shell: run.shell.clone(),
+                        available: true,
+                        error: None,
+                    }),
+                    Err(err) => shells.push(ShellCheckItem {
+                        job_id: job.id.clone(),
+                        shell: run.shell.clone(),
+                        available: false,
+                        error: Some(err),
+                    }),
+                }
+            }
+        }
+    }
+
+    let ready = jail_unavailable_reason.is_none()
+        && !runnable.is_empty()
+        && tools.iter().all(|t| t.error.is_none())
+        && shells.iter().all(|s| s.available);
+
+    PreflightReport {
+        host_os,
+        workflow_path: workflow_path_from_source(&plan.source),
+        ready,
+        host_runnable_jobs: runnable,
+        tools,
+        shells,
+        jail_unavailable_reason,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1092,9 +1397,7 @@ fn parse_semver_prefix(core: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::fs;
-    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[test]
@@ -1515,5 +1818,252 @@ mod tests {
         assert!(resolver
             .resolve(ToolKind::CliTool, "silent-tool@1.0")
             .is_err());
+    }
+
+    struct FakePreflightResolver {
+        missing: HashSet<ToolKind>,
+    }
+
+    impl ToolResolver for FakePreflightResolver {
+        fn resolve(&self, kind: ToolKind, requested: &str) -> Result<ResolvedTool, String> {
+            if self.missing.contains(&kind) {
+                return Err(format!("missing {} {requested}", kind.display_name()));
+            }
+            let ver = match kind {
+                ToolKind::Python => "3.12.7",
+                ToolKind::Node => "22.11.0",
+                ToolKind::Rust => "1.90.0",
+                ToolKind::Go => "1.22.5",
+                ToolKind::Uv => "0.5.14",
+                ToolKind::CliTool => "0.9.85",
+            };
+            Ok(ResolvedTool {
+                kind,
+                requested: requested.to_owned(),
+                resolved_version: ver.to_owned(),
+                root_dir: PathBuf::from("/opt/fake"),
+                executable_rel: PathBuf::from("bin/tool"),
+                package_manager_rel: None,
+                is_system_usr: false,
+            })
+        }
+    }
+
+    struct FakeHostEnv {
+        os: HostOs,
+        missing_shells: BTreeSet<String>,
+        jail_err: Option<String>,
+    }
+
+    impl HostEnvironmentCheck for FakeHostEnv {
+        fn host_os(&self) -> HostOs {
+            self.os
+        }
+
+        fn check_shell(&self, shell: &str, _jailed: bool) -> Result<(), String> {
+            if self.missing_shells.contains(shell) {
+                Err(format!("shell '{shell}' unavailable"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn check_jail(&self) -> Option<String> {
+            self.jail_err.clone()
+        }
+    }
+
+    #[test]
+    fn preflight_checks_all_six_tools_go_mod_shells_and_jail() {
+        use crate::workflow::parser::parse_workflow_yaml;
+
+        let dir = tempdir().unwrap();
+        let wf_dir = dir.path().join(".github/workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(dir.path().join("go.mod"), "module example.com/app\n\ngo 1.22.5\n").unwrap();
+        let yaml = r#"
+name: AllTools
+on: push
+jobs:
+  linux_all:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.5"
+          python-version: "3.12"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9
+      - shell: bash
+        run: echo ok
+  win_only:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: echo hi
+  blocked_by_win:
+    runs-on: ubuntu-latest
+    needs: [win_only]
+    steps:
+      - run: echo skipped
+"#;
+        let wf_path = wf_dir.join("ci.yml");
+        fs::write(&wf_path, yaml).unwrap();
+        let req = SnapshotRequest::File {
+            path: wf_path.to_string_lossy().into_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::Inline {
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+
+        // host_runnable_jobs drops win_only and blocked_by_win on Linux.
+        assert_eq!(host_runnable_jobs(&plan, HostOs::Linux), vec!["linux_all"]);
+
+        let ok_resolver = FakePreflightResolver {
+            missing: HashSet::new(),
+        };
+        let ok_host = FakeHostEnv {
+            os: HostOs::Linux,
+            missing_shells: BTreeSet::new(),
+            jail_err: None,
+        };
+
+        let report = preflight_workflow(&plan, Some(&req), None, true, &ok_resolver, &ok_host);
+        assert!(report.ready, "expected ready report: {report:?}");
+        assert_eq!(report.workflow_path, ".github/workflows/ci.yml");
+        assert_eq!(report.host_runnable_jobs, vec!["linux_all"]);
+        assert!(report.jail_unavailable_reason.is_none());
+        // Go version came from go.mod without executing code.
+        let go_item = report
+            .tools
+            .iter()
+            .find(|t| t.kind == ToolKind::Go)
+            .unwrap();
+        assert_eq!(go_item.requested, "1.22.5");
+        assert_eq!(go_item.resolved_version.as_deref(), Some("1.22.5"));
+        // Deduplicated Python (setup-uv python-version suppressed because setup-python exists).
+        let py_count = report
+            .tools
+            .iter()
+            .filter(|t| t.kind == ToolKind::Python)
+            .count();
+        assert_eq!(py_count, 1);
+        assert_eq!(report.tools.len(), 6);
+        assert_eq!(report.shells.len(), 1);
+        assert!(report.shells[0].available);
+
+        // Missing every tool kind flags all 6 errors and marks ready=false.
+        let all_missing = FakePreflightResolver {
+            missing: [
+                ToolKind::Python,
+                ToolKind::Node,
+                ToolKind::Rust,
+                ToolKind::Go,
+                ToolKind::Uv,
+                ToolKind::CliTool,
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let miss_host = FakeHostEnv {
+            os: HostOs::Linux,
+            missing_shells: ["bash".to_owned()].into_iter().collect(),
+            jail_err: Some("no bwrap".to_owned()),
+        };
+        let bad = preflight_workflow(&plan, Some(&req), None, true, &all_missing, &miss_host);
+        assert!(!bad.ready);
+        assert_eq!(bad.jail_unavailable_reason.as_deref(), Some("no bwrap"));
+        assert!(bad.tools.iter().all(|t| t.error.is_some()));
+        assert!(!bad.shells[0].available);
+
+        // When jailed=false, check_jail is skipped.
+        let unjailed = preflight_workflow(&plan, Some(&req), None, false, &ok_resolver, &miss_host);
+        assert!(unjailed.jail_unavailable_reason.is_none());
+        assert!(!unjailed.ready); // bash still unavailable
+
+        // JSON round-trip check for preflight & summary types.
+        let json = serde_json::to_string(&report).unwrap();
+        let parsed: PreflightReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, report);
+
+        let summary = WorkflowSummary {
+            path: ".github/workflows/ci.yml".to_owned(),
+            name: Some("AllTools".to_owned()),
+            launchable: true,
+            triggers: vec!["push".to_owned()],
+            routed_local: vec![],
+            jobs: vec![JobSummary {
+                id: "linux_all".to_owned(),
+                name: None,
+                host_os: HostOs::Linux,
+                launchable: true,
+                needs: vec![],
+                routed_local: false,
+            }],
+            error: None,
+        };
+        let sum_json = serde_json::to_string(&summary).unwrap();
+        let sum_parsed: WorkflowSummary = serde_json::from_str(&sum_json).unwrap();
+        assert_eq!(sum_parsed, summary);
+    }
+
+    #[test]
+    fn preflight_uv_checks_python_when_no_setup_python() {
+        use crate::workflow::parser::parse_workflow_yaml;
+
+        let yaml = r#"
+name: UvOnly
+on: push
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+      - run: uv run ruff check .
+"#;
+        let plan = parse_workflow_yaml(
+            WorkflowSource::Inline {
+                workflow_path: ".github/workflows/uv.yml".to_owned(),
+            },
+            yaml,
+        );
+        let resolver = FakePreflightResolver {
+            missing: [ToolKind::Python].into_iter().collect(),
+        };
+        let host = FakeHostEnv {
+            os: HostOs::Linux,
+            missing_shells: BTreeSet::new(),
+            jail_err: None,
+        };
+        let report = preflight_workflow(&plan, None, None, true, &resolver, &host);
+        assert!(!report.ready);
+        assert!(report
+            .tools
+            .iter()
+            .any(|t| t.kind == ToolKind::Uv && t.error.is_none()));
+        assert!(report
+            .tools
+            .iter()
+            .any(|t| t.kind == ToolKind::Python && t.requested == "3.12" && t.error.is_some()));
     }
 }

@@ -148,6 +148,8 @@ pub(super) struct Item {
     approved_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_snapshot: Option<LocalSnapshotRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workflow_path: Option<String>,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
@@ -192,6 +194,8 @@ struct Request {
     repo: Repo,
     platform: String,
     approved_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workflow_path: Option<String>,
 }
 
 fn current_approval(approved_at: u64, time: u64) -> bool {
@@ -350,6 +354,7 @@ impl Board {
         item.queued = 0;
         item.done = item.repo.sha.clone();
         item.manual.clear();
+        item.workflow_path = None;
         item.retry = 0;
         item.attempt = 0;
         self.record_incomplete(
@@ -372,6 +377,9 @@ impl Board {
         {
             return Err("Approval expired. Review the revision again.".into());
         }
+        if let Some(ref wf) = request.workflow_path {
+            crate::workflow::snapshot::validate_direct_workflow_path(wf)?;
+        }
         let item = self
             .items
             .get_mut(&request.repo.id)
@@ -381,6 +389,7 @@ impl Board {
             return Err("This project already has a queued job.".into());
         }
         item.manual = request.platform;
+        item.workflow_path = request.workflow_path;
         item.approved_at = request.approved_at;
         item.retry = 0;
         item.attempt = 0;
@@ -405,6 +414,7 @@ impl Board {
             }
             expired.push(item.clone());
             item.manual.clear();
+            item.workflow_path = None;
             item.queued = 0;
             item.retry = 0;
             item.attempt = 0;
@@ -450,6 +460,7 @@ impl Board {
                 }
                 // A revision approval only applies to the reviewed repository details.
                 item.manual.clear();
+                item.workflow_path = None;
                 item.attempt = 0;
                 item.retry = 0;
                 if item.done == repo.sha {
@@ -502,6 +513,7 @@ impl Board {
             item.approved_at = 0;
         }
         self.expire_approvals(time);
+        let _ = worker::clear_active_progress(&root());
         self.next = 0;
     }
 
@@ -558,6 +570,7 @@ impl Board {
             row.retry = 0;
             row.attempt = 0;
             row.manual.clear();
+            row.workflow_path = None;
         }
         let (stage, passed, log, workflow) = match result {
             Ok(r) => (r.stage, r.passed, r.log, r.workflow),
@@ -606,7 +619,13 @@ fn init() -> Result<()> {
     }
     Ok(())
 }
-fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result<()> {
+fn enable(
+    scope: String,
+    level: usize,
+    trust: Trust,
+    identity: String,
+    limits: Option<crate::workflow::limits::ResourceLimits>,
+) -> Result<()> {
     if level > 2 {
         return Err("Invalid budget".into());
     }
@@ -623,8 +642,11 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
     if cfg!(target_os = "macos") && !matches!(trust, Trust::Safe) {
         return Err("Only built-in source checks are available on this host.".into());
     }
-    if !cfg!(target_os = "linux") && level != 0 {
-        return Err("Resource levels are only available on Linux.".into());
+    if !cfg!(any(target_os = "linux", windows)) && (level != 0 || limits.is_some()) {
+        return Err("Resource limits are only available on Linux and Windows.".into());
+    }
+    if let Some(ref custom) = limits {
+        custom.validate()?;
     }
     trust.validate(&scope, &identity, &scan)?;
     let config = Config {
@@ -632,7 +654,7 @@ fn enable(scope: String, level: usize, trust: Trust, identity: String) -> Result
         identity: scan.identity.clone(),
         level,
         trust,
-        limits: None,
+        limits,
     };
     let registration = service::prepare()?;
     let mut board = read_board(&config)?;
@@ -714,7 +736,11 @@ impl Selection {
             .ok_or_else(|| "The worker or project changed. Review the revision again.".into())
     }
 }
-fn request(target: Option<Selection>, platform: &str) -> Result<()> {
+fn request(
+    target: Option<Selection>,
+    platform: &str,
+    workflow_path: Option<String>,
+) -> Result<()> {
     if !matches!(
         platform,
         "source" | "linux" | "windows" | "workflow" | "refresh" | "cancel"
@@ -730,6 +756,13 @@ fn request(target: Option<Selection>, platform: &str) -> Result<()> {
     if platform == "windows" && (!cfg!(target_os = "linux") || !windows().is_file()) {
         return Err("Windows adapter missing".into());
     }
+    let normalized_wf = match workflow_path.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        Some(wf) => {
+            crate::workflow::snapshot::validate_direct_workflow_path(&wf)?;
+            Some(wf)
+        }
+        None => None,
+    };
     if !service::active() {
         return Err("Go online first.".into());
     }
@@ -749,6 +782,7 @@ fn request(target: Option<Selection>, platform: &str) -> Result<()> {
         repo: item.repo.clone(),
         platform: platform.into(),
         approved_at: if cancelling { item.queued } else { now() },
+        workflow_path: if cancelling { None } else { normalized_wf },
     };
     if board.session.is_empty() || (!cancelling && item.queued != 0) {
         return Err("Wait for the worker to be ready and the project queue to clear.".into());
@@ -757,6 +791,13 @@ fn request(target: Option<Selection>, platform: &str) -> Result<()> {
 }
 #[path = "worker.rs"]
 pub(super) mod worker;
+
+pub(super) fn read_active_progress(
+    state_dir: &std::path::Path,
+) -> Option<crate::workflow::exec::ActiveRunProgress> {
+    let bytes = fs::read(state_dir.join(crate::workflow::exec::ACTIVE_PROGRESS_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 #[tauri::command]
 pub async fn status() -> Result<Value> {
@@ -767,10 +808,12 @@ pub async fn status() -> Result<Value> {
         .values()
         .filter(|item| item.queued != 0 && !b.is_running(&item.repo))
         .count();
+    let progress = read_active_progress(&root());
     Ok(serde_json::json!({
         "config": c, "board": b, "queued": queued,
         "online": service::active(),
-        "host": HOST, "windows": cfg!(target_os="linux") && windows().is_file()
+        "host": HOST, "windows": cfg!(target_os="linux") && windows().is_file(),
+        "progress": progress
     }))
 }
 #[tauri::command]
@@ -781,11 +824,13 @@ pub async fn control(
     level: usize,
     trust: Trust,
     identity: String,
+    limits: Option<crate::workflow::limits::ResourceLimits>,
+    workflow_path: Option<String>,
 ) -> Result<()> {
     tauri::async_runtime::spawn_blocking(move || match action.as_str() {
-        "start" => enable(scope, level, trust, identity),
+        "start" => enable(scope, level, trust, identity, limits),
         "stop" => service::pause(),
-        p => request(selection, p),
+        p => request(selection, p, workflow_path),
     })
     .await
     .map_err(|e| e.to_string())?
@@ -796,7 +841,7 @@ fn enable_cli(args: &[String]) -> Result<()> {
         .ok_or("Specify an owner or owner/repository.")?
         .clone();
     if args.len() == 1 {
-        return enable(scope, 0, Trust::Safe, String::new());
+        return enable(scope, 0, Trust::Safe, String::new(), None);
     }
     let scan = discover(&scope)?;
     let trust = match args[1].as_str() {
@@ -817,7 +862,7 @@ fn enable_cli(args: &[String]) -> Result<()> {
             return Err("Use --enable OWNER [--trust-owner | --trust-repos OWNER/REPO ...]".into())
         }
     };
-    enable(scope, 0, trust, scan.identity)
+    enable(scope, 0, trust, scan.identity, None)
 }
 
 pub fn cli(args: &[String]) -> Option<Result<()>> {
@@ -851,6 +896,7 @@ pub fn cli(args: &[String]) -> Option<Result<()>> {
                             "source"
                         })
                 },
+                None,
             )
         })()),
         _ => None,
@@ -878,6 +924,7 @@ mod tests {
             repo: repo("a", sha),
             session: String::new(),
             approved_at: 2,
+            workflow_path: None,
         };
         board.reconcile(vec![repo("a", "3")], 3);
         assert_eq!(board.history[0].stage, Stage::Skipped);
@@ -1059,6 +1106,7 @@ mod tests {
                 session: b.session.clone(),
                 platform: "linux".into(),
                 approved_at: 2,
+                workflow_path: None,
             },
             2,
         )
@@ -1085,6 +1133,7 @@ mod tests {
             repo: repo("a", "1"),
             platform: "linux".into(),
             approved_at: 5,
+            workflow_path: None,
         };
         let mut changed = request();
         changed.repo.private = false;
@@ -1363,5 +1412,102 @@ mod tests {
         assert!(board.seen_deliveries.is_empty());
         assert!(board.record_delivery("legacy-del-1", 50));
         assert!(!board.record_delivery("legacy-del-1", 51));
+    }
+
+    #[test]
+    fn request_workflow_path_validates_and_clears_on_finish_cancel_expire_reconcile() {
+        let mut board = Board {
+            session: "sess-1".into(),
+            ..Board::default()
+        };
+        board.reconcile(vec![repo("a", "sha1")], 1);
+
+        // Traversal path is rejected.
+        let bad_req = Request {
+            session: "sess-1".into(),
+            repo: repo("a", "sha1"),
+            platform: "linux".into(),
+            approved_at: 10,
+            workflow_path: Some("../evil.yml".into()),
+        };
+        assert!(board.approve(bad_req, 10).is_err());
+
+        // Valid path is stored on item and cleared on finish.
+        let ok_req = Request {
+            session: "sess-1".into(),
+            repo: repo("a", "sha1"),
+            platform: "linux".into(),
+            approved_at: 10,
+            workflow_path: Some(".github/workflows/ci.yml".into()),
+        };
+        board.approve(ok_req, 10).unwrap();
+        assert_eq!(
+            board.items["a"].workflow_path.as_deref(),
+            Some(".github/workflows/ci.yml")
+        );
+        let item = board.ready(10).unwrap();
+        board.start(item.clone());
+        board.finish(
+            item,
+            Ok(Run {
+                sha: "sha1".into(),
+                stage: Stage::Workflow,
+                passed: true,
+                log: "ok".into(),
+                workflow: None,
+            }),
+            15,
+        );
+        assert!(board.items["a"].workflow_path.is_none());
+
+        // Reconcile clears workflow_path when sha changes.
+        let req2 = Request {
+            session: "sess-1".into(),
+            repo: repo("a", "sha1"),
+            platform: "linux".into(),
+            approved_at: 20,
+            workflow_path: Some(".github/workflows/lint.yml".into()),
+        };
+        board.approve(req2, 20).unwrap();
+        board.reconcile(vec![repo("a", "sha2")], 25);
+        assert!(board.items["a"].workflow_path.is_none());
+
+        // Expire clears workflow_path.
+        board.items.get_mut("a").unwrap().queued = 0;
+        let req3 = Request {
+            session: "sess-1".into(),
+            repo: repo("a", "sha2"),
+            platform: "linux".into(),
+            approved_at: 30,
+            workflow_path: Some(".github/workflows/build.yml".into()),
+        };
+        board.approve(req3, 30).unwrap();
+        assert!(board.expire_approvals(30 + APPROVAL_LIFETIME));
+        assert!(board.items["a"].workflow_path.is_none());
+
+        // Cancel clears workflow_path.
+        board.reconcile(vec![repo("a", "sha3")], 2000);
+        board.items.get_mut("a").unwrap().queued = 0;
+        let req4 = Request {
+            session: "sess-1".into(),
+            repo: repo("a", "sha3"),
+            platform: "linux".into(),
+            approved_at: 2000,
+            workflow_path: Some(".github/workflows/deploy.yml".into()),
+        };
+        board.approve(req4, 2000).unwrap();
+        board
+            .approve(
+                Request {
+                    session: "sess-1".into(),
+                    repo: repo("a", "sha3"),
+                    platform: "cancel".into(),
+                    approved_at: 2000,
+                    workflow_path: None,
+                },
+                2001,
+            )
+            .unwrap();
+        assert!(board.items["a"].workflow_path.is_none());
     }
 }

@@ -15,10 +15,79 @@ use crate::workflow::{HostOs, JobPlan, StepKind, StepPlan, WorkflowPlan, Workflo
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const WORKFLOW_RUN_SCHEMA_VERSION: u32 = 1;
 pub const MAX_STEP_OUTPUT_BYTES: usize = 32 * 1024;
+pub const ACTIVE_PROGRESS_FILE: &str = "active-progress.json";
+#[allow(dead_code)] // Consumed by the desktop progress watcher in Wave B.
+pub const PROGRESS_EVENT_NAME: &str = "workflow-progress";
+pub const PROGRESS_FLUSH_MIN_INTERVAL_MS: u64 = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStepState {
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Skipped,
+    RunnerError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveJobState {
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Skipped,
+    RunnerError,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStepProgress {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub kind: String,
+    pub state: LiveStepState,
+    pub exit_code: Option<i32>,
+    pub elapsed_ms: u64,
+    pub output_tail: String,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveJobProgress {
+    pub job_id: String,
+    pub job_name: Option<String>,
+    pub state: LiveJobState,
+    pub current_step: Option<usize>,
+    pub elapsed_ms: u64,
+    pub steps: Vec<LiveStepProgress>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRunProgress {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub repo: String,
+    pub sha: String,
+    pub workflow_path: String,
+    pub workflow_name: Option<String>,
+    pub started_at: u64,
+    pub updated_at: u64,
+    pub finished: bool,
+    pub passed: Option<bool>,
+    pub jobs: Vec<LiveJobProgress>,
+}
+
+pub trait ProgressSink: Send + Sync {
+    fn on_update(&self, snapshot: &ActiveRunProgress);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,6 +214,10 @@ pub trait JobSession {
     fn step_updates(&mut self) -> Result<StepUpdates, String> {
         Ok(StepUpdates::default())
     }
+
+    /// Optional callback invoked with throttled live `(output_tail, truncated)` snapshots
+    /// while a step is executing.
+    fn set_step_output_callback(&mut self, _cb: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>) {}
 }
 
 pub trait StepRunner {
@@ -328,6 +401,7 @@ fn job_status_to_result(status: JobStatus) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn default_event_for_plan(plan: &WorkflowPlan, req: &SnapshotRequest) -> WorkflowEvent {
     WorkflowEvent {
         event: EventKind::Push,
@@ -670,6 +744,7 @@ fn make_job_runner_error(
 }
 
 /// Executes every job in `plan` in topological `needs:` order using a default push event.
+#[cfg(test)]
 pub fn execute_workflow_plan(
     plan: &WorkflowPlan,
     req: &SnapshotRequest,
@@ -784,6 +859,277 @@ fn validate_selected_jobs<'a>(
     Err(results)
 }
 
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn live_step_state(status: StepStatus) -> LiveStepState {
+    match status {
+        StepStatus::Passed => LiveStepState::Passed,
+        StepStatus::Failed => LiveStepState::Failed,
+        StepStatus::Skipped => LiveStepState::Skipped,
+        StepStatus::RunnerError => LiveStepState::RunnerError,
+    }
+}
+
+fn live_job_state(status: JobStatus) -> LiveJobState {
+    match status {
+        JobStatus::Passed => LiveJobState::Passed,
+        JobStatus::Failed => LiveJobState::Failed,
+        JobStatus::Skipped => LiveJobState::Skipped,
+        JobStatus::RunnerError => LiveJobState::RunnerError,
+    }
+}
+
+struct ProgressTracker<'a> {
+    sink: Option<&'a dyn ProgressSink>,
+    state: Mutex<ActiveRunProgress>,
+}
+
+impl<'a> ProgressTracker<'a> {
+    fn new(
+        plan: &WorkflowPlan,
+        req: &SnapshotRequest,
+        scope: &str,
+        sink: Option<&'a dyn ProgressSink>,
+    ) -> Self {
+        let now = unix_secs_now();
+        let sha = revision_from_plan(plan, req);
+        let short_sha = &sha[..sha.len().min(12)];
+        let jobs = plan
+            .jobs
+            .iter()
+            .map(|job| LiveJobProgress {
+                job_id: job.id.clone(),
+                job_name: job.name.clone(),
+                state: LiveJobState::Pending,
+                current_step: None,
+                elapsed_ms: 0,
+                steps: job
+                    .steps
+                    .iter()
+                    .map(|step| LiveStepProgress {
+                        index: step.index,
+                        id: step.id.clone(),
+                        name: step.name.clone(),
+                        kind: step_kind_label(&step.kind).to_owned(),
+                        state: LiveStepState::Pending,
+                        exit_code: None,
+                        elapsed_ms: 0,
+                        output_tail: String::new(),
+                        truncated: false,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let tracker = Self {
+            sink,
+            state: Mutex::new(ActiveRunProgress {
+                schema_version: WORKFLOW_RUN_SCHEMA_VERSION,
+                run_id: format!("{scope}-{short_sha}-{now}"),
+                repo: scope.to_owned(),
+                sha,
+                workflow_path: workflow_path_from_source(&plan.source),
+                workflow_name: plan.name.clone(),
+                started_at: now,
+                updated_at: now,
+                finished: false,
+                passed: None,
+                jobs,
+            }),
+        };
+        tracker.emit();
+        tracker
+    }
+
+    fn update(&self, f: impl FnOnce(&mut ActiveRunProgress)) {
+        let Some(sink) = self.sink else { return };
+        let snapshot = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            f(&mut guard);
+            guard.updated_at = unix_secs_now();
+            guard.clone()
+        };
+        sink.on_update(&snapshot);
+    }
+
+    fn emit(&self) {
+        let Some(sink) = self.sink else { return };
+        if let Ok(guard) = self.state.lock() {
+            sink.on_update(&guard);
+        }
+    }
+
+    fn apply_job_result(&self, result: &JobRunResult) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == result.job_id) {
+                job.state = live_job_state(result.status);
+                job.current_step = None;
+                job.elapsed_ms = result.elapsed_ms;
+                for sr in &result.steps {
+                    if let Some(st) = job.steps.iter_mut().find(|s| s.index == sr.index) {
+                        st.state = live_step_state(sr.status);
+                        st.exit_code = sr.exit_code;
+                        st.elapsed_ms = sr.elapsed_ms;
+                        st.output_tail = sr.output.clone();
+                        st.truncated = sr.truncated;
+                    }
+                }
+            }
+        });
+    }
+
+    fn mark_job_running(&self, job_id: &str) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == job_id) {
+                job.state = LiveJobState::Running;
+                job.current_step = None;
+            }
+        });
+    }
+
+    fn mark_job_finished(&self, job_id: &str, status: JobStatus, elapsed_ms: u64) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == job_id) {
+                job.state = live_job_state(status);
+                job.current_step = None;
+                job.elapsed_ms = elapsed_ms;
+            }
+        });
+    }
+
+    fn mark_step_skipped(&self, job_id: &str, step_index: usize) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == job_id) {
+                if let Some(step) = job.steps.iter_mut().find(|s| s.index == step_index) {
+                    step.state = LiveStepState::Skipped;
+                }
+            }
+        });
+    }
+
+    fn mark_step_running(&self, job_id: &str, step_index: usize) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == job_id) {
+                job.current_step = Some(step_index);
+                if let Some(step) = job.steps.iter_mut().find(|s| s.index == step_index) {
+                    step.state = LiveStepState::Running;
+                }
+            }
+        });
+    }
+
+    fn mark_step_output(&self, job_id: &str, step_index: usize, tail: &str, truncated: bool) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == job_id) {
+                if let Some(step) = job.steps.iter_mut().find(|s| s.index == step_index) {
+                    step.output_tail = tail.to_owned();
+                    step.truncated = truncated;
+                }
+            }
+        });
+    }
+
+    fn mark_step_finished(&self, job_id: &str, step: &StepRunResult) {
+        self.update(|p| {
+            if let Some(job) = p.jobs.iter_mut().find(|j| j.job_id == job_id) {
+                if let Some(st) = job.steps.iter_mut().find(|s| s.index == step.index) {
+                    st.state = live_step_state(step.status);
+                    st.exit_code = step.exit_code;
+                    st.elapsed_ms = step.elapsed_ms;
+                    st.output_tail = step.output.clone();
+                    st.truncated = step.truncated;
+                }
+            }
+        });
+    }
+
+    fn mark_run_finished(&self, passed: bool) {
+        self.update(|p| {
+            p.finished = true;
+            p.passed = Some(passed);
+        });
+    }
+
+    fn run_step_with_progress(
+        &self,
+        session: &mut dyn JobSession,
+        job: &JobPlan,
+        step: &StepPlan,
+        remaining_timeout_secs: u64,
+    ) -> StepOutcome {
+        if self.sink.is_none() {
+            return session.run_step(job, step, remaining_timeout_secs);
+        }
+
+        #[derive(Default)]
+        struct RelayState {
+            pending: Option<(String, bool)>,
+            done: bool,
+        }
+
+        let relay = Arc::new((Mutex::new(RelayState::default()), Condvar::new()));
+        let relay_cb = Arc::clone(&relay);
+        session.set_step_output_callback(Some(Arc::new(move |tail, truncated| {
+            let (lock, cvar) = &*relay_cb;
+            if let Ok(mut guard) = lock.lock() {
+                guard.pending = Some((tail.to_owned(), truncated));
+                cvar.notify_one();
+            }
+        })));
+
+        let outcome = std::thread::scope(|scope| {
+            let relay_thread = Arc::clone(&relay);
+            let job_id = job.id.as_str();
+            let step_index = step.index;
+            scope.spawn(move || {
+                let (lock, cvar) = &*relay_thread;
+                loop {
+                    let next = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while guard.pending.is_none() && !guard.done {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if let Some(chunk) = guard.pending.take() {
+                            Some(chunk)
+                        } else if guard.done {
+                            None
+                        } else {
+                            continue;
+                        }
+                    };
+                    match next {
+                        Some((tail, truncated)) => {
+                            self.mark_step_output(job_id, step_index, &tail, truncated);
+                        }
+                        None => break,
+                    }
+                }
+            });
+
+            let result = session.run_step(job, step, remaining_timeout_secs);
+            session.set_step_output_callback(None);
+            let (lock, cvar) = &*relay;
+            if let Ok(mut guard) = lock.lock() {
+                guard.done = true;
+                cvar.notify_one();
+            }
+            result
+        });
+
+        outcome
+    }
+}
+
 pub fn execute_workflow_plan_for_event(
     plan: &WorkflowPlan,
     req: &SnapshotRequest,
@@ -792,13 +1138,30 @@ pub fn execute_workflow_plan_for_event(
     options: &ExecOptions,
     runner: &dyn StepRunner,
 ) -> WorkflowRunResult {
+    execute_workflow_plan_for_event_with_progress(plan, req, scope, event, options, runner, None)
+}
+
+pub fn execute_workflow_plan_for_event_with_progress(
+    plan: &WorkflowPlan,
+    req: &SnapshotRequest,
+    scope: &str,
+    event: &WorkflowEvent,
+    options: &ExecOptions,
+    runner: &dyn StepRunner,
+    progress: Option<&dyn ProgressSink>,
+) -> WorkflowRunResult {
     let workflow_start = Instant::now();
+    let tracker = ProgressTracker::new(plan, req, scope, progress);
     let mut job_results = Vec::with_capacity(plan.jobs.len());
 
     let selected_set = match options.selected_jobs.as_deref() {
         Some(selected) => match validate_selected_jobs(plan, selected) {
             Ok(set) => Some(set),
             Err(refused_results) => {
+                for jr in &refused_results {
+                    tracker.apply_job_result(jr);
+                }
+                tracker.mark_run_finished(false);
                 return WorkflowRunResult {
                     schema_version: WORKFLOW_RUN_SCHEMA_VERSION,
                     workflow_name: plan.name.clone(),
@@ -841,9 +1204,7 @@ pub fn execute_workflow_plan_for_event(
     match topo_sort_jobs(&plan.jobs) {
         Ok(order) => {
             let mut needs = Needs {
-                run_id: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs()),
+                run_id: unix_secs_now(),
                 ..Needs::default()
             };
             let mut failed_matrix_groups: BTreeSet<String> = BTreeSet::new();
@@ -852,7 +1213,9 @@ pub fn execute_workflow_plan_for_event(
                 if let Some(selected) = selected_set.as_ref() {
                     if !selected.contains(job.id.as_str()) {
                         needs.results.insert(job.id.clone(), "skipped".to_owned());
-                        job_results.push(make_skipped_job(job));
+                        let skipped = make_skipped_job(job);
+                        tracker.apply_job_result(&skipped);
+                        job_results.push(skipped);
                         continue;
                     }
                 }
@@ -861,7 +1224,9 @@ pub fn execute_workflow_plan_for_event(
                     if let Some(ref template_id) = job.template_job_id {
                         if failed_matrix_groups.contains(template_id) {
                             needs.results.insert(job.id.clone(), "skipped".to_owned());
-                            job_results.push(make_skipped_job(job));
+                            let skipped = make_skipped_job(job);
+                            tracker.apply_job_result(&skipped);
+                            job_results.push(skipped);
                             continue;
                         }
                     }
@@ -877,9 +1242,12 @@ pub fn execute_workflow_plan_for_event(
                         &needs,
                         &effective_options,
                         runner,
+                        &tracker,
                     )
                 } else {
-                    make_skipped_job(job)
+                    let skipped = make_skipped_job(job);
+                    tracker.apply_job_result(&skipped);
+                    skipped
                 };
                 if fail_fast
                     && matches!(
@@ -904,7 +1272,9 @@ pub fn execute_workflow_plan_for_event(
         }
         Err(err) => {
             for job in &plan.jobs {
-                job_results.push(make_job_runner_error(job, 0, err.clone(), Vec::new()));
+                let err_job = make_job_runner_error(job, 0, err.clone(), Vec::new());
+                tracker.apply_job_result(&err_job);
+                job_results.push(err_job);
             }
         }
     }
@@ -928,6 +1298,8 @@ pub fn execute_workflow_plan_for_event(
         && job_results
             .iter()
             .all(|j| matches!(j.status, JobStatus::Passed | JobStatus::Skipped));
+
+    tracker.mark_run_finished(passed);
 
     WorkflowRunResult {
         schema_version: WORKFLOW_RUN_SCHEMA_VERSION,
@@ -953,33 +1325,39 @@ fn execute_single_job(
     needs: &Needs,
     options: &ExecOptions,
     runner: &dyn StepRunner,
+    tracker: &ProgressTracker<'_>,
 ) -> JobRunResult {
     let job_start = Instant::now();
+    tracker.mark_job_running(&job.id);
 
     let effective_limits = options.limits.effective_for_job(job.timeout_minutes);
     if let Err(err) = effective_limits.validate() {
-        return make_job_runner_error(
+        let res = make_job_runner_error(
             job,
             job_start.elapsed().as_millis() as u64,
             format!("Invalid resource limits for job '{}': {err}", job.id),
             Vec::new(),
         );
+        tracker.apply_job_result(&res);
+        return res;
     }
 
     if !job.launchable {
-        return make_job_runner_error(
+        let res = make_job_runner_error(
             job,
             job_start.elapsed().as_millis() as u64,
             format!("Job '{}' is not launchable.", job.id),
             Vec::new(),
         );
+        tracker.apply_job_result(&res);
+        return res;
     }
 
     match options.host_registry.dispatch(job.runner.host_os) {
         HostDispatch::LocalNative => {}
         HostDispatch::RemoteAdapter(adapter_path) => {
             if !adapter_path.is_file() {
-                return make_job_runner_error(
+                let res = make_job_runner_error(
                     job,
                     job_start.elapsed().as_millis() as u64,
                     format!(
@@ -989,10 +1367,12 @@ fn execute_single_job(
                     ),
                     Vec::new(),
                 );
+                tracker.apply_job_result(&res);
+                return res;
             }
         }
         HostDispatch::MissingHost { required, local } => {
-            return make_job_runner_error(
+            let res = make_job_runner_error(
                 job,
                 job_start.elapsed().as_millis() as u64,
                 format!(
@@ -1002,6 +1382,8 @@ fn execute_single_job(
                 ),
                 Vec::new(),
             );
+            tracker.apply_job_result(&res);
+            return res;
         }
     }
 
@@ -1017,12 +1399,14 @@ fn execute_single_job(
     let mut session = match runner.open_job(&plan, &job, req, scope, &effective_limits, options) {
         Ok(s) => s,
         Err(err) => {
-            return make_job_runner_error(
+            let res = make_job_runner_error(
                 &job,
                 job_start.elapsed().as_millis() as u64,
                 err,
                 Vec::new(),
             );
+            tracker.apply_job_result(&res);
+            return res;
         }
     };
 
@@ -1042,6 +1426,7 @@ fn execute_single_job(
 
     for step in &plain_steps {
         if timed_out {
+            tracker.mark_step_skipped(&job.id, step.index);
             steps.push(make_skipped_step(step));
             continue;
         }
@@ -1068,6 +1453,7 @@ fn execute_single_job(
 
         if !should_run {
             remember_step(&mut ctx, step, "skipped", "skipped", BTreeMap::new());
+            tracker.mark_step_skipped(&job.id, step.index);
             steps.push(make_skipped_step(step));
             continue;
         }
@@ -1081,7 +1467,7 @@ fn execute_single_job(
                 step.index + 1
             );
             let (output, truncated) = truncate_output_tail(msg.as_bytes(), MAX_STEP_OUTPUT_BYTES);
-            steps.push(StepRunResult {
+            let step_result = StepRunResult {
                 index: step.index,
                 id: step.id.clone(),
                 name: step.name.clone(),
@@ -1094,7 +1480,9 @@ fn execute_single_job(
                 elapsed_ms: 0,
                 output,
                 truncated,
-            });
+            };
+            tracker.mark_step_finished(&job.id, &step_result);
+            steps.push(step_result);
             job_status = JobStatus::RunnerError;
             job_failure_kind = Some(FailureKind::Runner);
             failed = true;
@@ -1102,6 +1490,7 @@ fn execute_single_job(
             continue;
         }
 
+        tracker.mark_step_running(&job.id, step.index);
         let remaining_timeout_secs = effective_limits.timeout_secs.saturating_sub(elapsed_secs);
         let rendered = render_step(step, &ctx);
         let mut ready = rendered.as_ref().unwrap_or(step).clone();
@@ -1126,7 +1515,12 @@ fn execute_single_job(
                 output: "Nothing was restored or saved. Priism Actions keeps no caches between jobs, so one job cannot leave something bad for the next.".to_owned(),
                 truncated: false,
             },
-            _ => session.run_step(&job, step, remaining_timeout_secs),
+            _ => tracker.run_step_with_progress(
+                session.as_mut(),
+                &job,
+                step,
+                remaining_timeout_secs,
+            ),
         };
         if matches!(step.kind, StepKind::Run(_)) && outcome.status != StepStatus::RunnerError {
             match session.step_updates() {
@@ -1171,7 +1565,7 @@ fn execute_single_job(
             StepStatus::Passed | StepStatus::Skipped => None,
         };
 
-        steps.push(StepRunResult {
+        let step_result = StepRunResult {
             index: step.index,
             id: step.id.clone(),
             name: step.name.clone(),
@@ -1184,7 +1578,9 @@ fn execute_single_job(
             elapsed_ms: outcome.elapsed_ms,
             output,
             truncated,
-        });
+        };
+        tracker.mark_step_finished(&job.id, &step_result);
+        steps.push(step_result);
 
         match outcome.status {
             StepStatus::Passed | StepStatus::Skipped => {}
@@ -1210,13 +1606,15 @@ fn execute_single_job(
     let outputs = render_env(&job.outputs, &ctx);
     let resolved_tools = session.resolved_tools();
     let artifacts = session.artifacts();
+    let elapsed_ms = job_start.elapsed().as_millis() as u64;
+    tracker.mark_job_finished(&job.id, job_status, elapsed_ms);
     JobRunResult {
         job_id: job.id.clone(),
         job_name: job.name.clone(),
         outputs,
         status: job_status,
         failure_kind: job_failure_kind,
-        elapsed_ms: job_start.elapsed().as_millis() as u64,
+        elapsed_ms,
         resolved_tools,
         artifacts,
         steps,
@@ -2391,5 +2789,142 @@ jobs:
 
         let text = format_run_text(&result);
         assert!(text.contains("Artifact: dist-linux (1 files, 42 bytes, sha256=1234567890ab)"));
+    }
+
+    #[test]
+    fn execute_with_progress_emits_ordered_states_and_live_output() {
+        struct RecordingSink {
+            snapshots: Mutex<Vec<ActiveRunProgress>>,
+        }
+        impl ProgressSink for RecordingSink {
+            fn on_update(&self, snapshot: &ActiveRunProgress) {
+                self.snapshots.lock().unwrap().push(snapshot.clone());
+            }
+        }
+        struct LiveSession {
+            cb: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
+        }
+        impl JobSession for LiveSession {
+            fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
+                Vec::new()
+            }
+            fn set_step_output_callback(
+                &mut self,
+                cb: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
+            ) {
+                self.cb = cb;
+            }
+            fn run_step(
+                &mut self,
+                _job: &JobPlan,
+                step: &StepPlan,
+                _remaining_timeout_secs: u64,
+            ) -> StepOutcome {
+                if let Some(cb) = &self.cb {
+                    cb("streaming line\n", false);
+                }
+                if step.index == 1 {
+                    StepOutcome {
+                        status: StepStatus::Failed,
+                        exit_code: Some(1),
+                        failure_kind: Some(FailureKind::Project),
+                        elapsed_ms: 5,
+                        output: "streaming line\nboom".to_owned(),
+                        truncated: false,
+                    }
+                } else {
+                    StepOutcome {
+                        status: StepStatus::Passed,
+                        exit_code: Some(0),
+                        failure_kind: None,
+                        elapsed_ms: 3,
+                        output: "streaming line\nok".to_owned(),
+                        truncated: false,
+                    }
+                }
+            }
+        }
+        struct LiveRunner;
+        impl StepRunner for LiveRunner {
+            fn open_job(
+                &self,
+                _plan: &WorkflowPlan,
+                _job: &JobPlan,
+                _req: &SnapshotRequest,
+                _scope: &str,
+                _effective_limits: &ResourceLimits,
+                _options: &ExecOptions,
+            ) -> Result<Box<dyn JobSession>, String> {
+                Ok(Box::new(LiveSession { cb: None }))
+            }
+        }
+
+        let yaml = "name: Progress CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: First\n        run: echo one\n      - name: Second\n        run: exit 1\n";
+        let plan = parse_fixture(yaml);
+        let sink = RecordingSink {
+            snapshots: Mutex::new(Vec::new()),
+        };
+        let opts = default_opts();
+        let event = WorkflowEvent {
+            event: EventKind::Push,
+            sha: "abc123".to_owned(),
+            ..WorkflowEvent::default()
+        };
+
+        let result = execute_workflow_plan_for_event_with_progress(
+            &plan,
+            &fake_req(),
+            "owner/repo",
+            &event,
+            &opts,
+            &LiveRunner,
+            Some(&sink),
+        );
+        assert!(!result.passed);
+
+        let snapshots = sink.snapshots.lock().unwrap();
+        assert!(!snapshots.is_empty());
+        assert_eq!(snapshots[0].jobs[0].state, LiveJobState::Pending);
+        assert_eq!(snapshots[0].jobs[0].steps[0].state, LiveStepState::Pending);
+
+        let step0_states: Vec<LiveStepState> = snapshots
+            .iter()
+            .map(|s| s.jobs[0].steps[0].state)
+            .collect();
+        let mut step0_dedup = step0_states.clone();
+        step0_dedup.dedup();
+        assert_eq!(
+            step0_dedup,
+            vec![
+                LiveStepState::Pending,
+                LiveStepState::Running,
+                LiveStepState::Passed
+            ]
+        );
+
+        let step1_states: Vec<LiveStepState> = snapshots
+            .iter()
+            .map(|s| s.jobs[0].steps[1].state)
+            .collect();
+        let mut step1_dedup = step1_states;
+        step1_dedup.dedup();
+        assert_eq!(
+            step1_dedup,
+            vec![
+                LiveStepState::Pending,
+                LiveStepState::Running,
+                LiveStepState::Failed
+            ]
+        );
+
+        let last = snapshots.last().unwrap();
+        assert!(last.finished);
+        assert_eq!(last.passed, Some(false));
+        assert_eq!(last.jobs[0].state, LiveJobState::Failed);
+
+        // Round-trip JSON serialization matches schema expectations.
+        let json = serde_json::to_string(last).unwrap();
+        let decoded: ActiveRunProgress = serde_json::from_str(&json).unwrap();
+        assert_eq!(&decoded, last);
     }
 }

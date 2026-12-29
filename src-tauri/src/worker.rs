@@ -1,14 +1,57 @@
 use super::*;
 use crate::workflow::events::WorkflowEvent;
 use crate::workflow::exec::{
-    execute_workflow_plan, execute_workflow_plan_for_event, format_run_text, ExecOptions,
-    StepRunner,
+    execute_workflow_plan_for_event_with_progress, format_run_text, ActiveRunProgress,
+    ExecOptions, ProgressSink, StepRunner, ACTIVE_PROGRESS_FILE,
 };
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
 #[cfg(test)]
 use crate::workflow::snapshot::DEFAULT_WORKFLOW_PATH;
 use std::thread::{self, JoinHandle};
+
+pub(super) struct FileProgressSink {
+    dir: PathBuf,
+}
+
+impl FileProgressSink {
+    pub(super) fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    #[cfg(test)]
+    pub(super) fn path(&self) -> PathBuf {
+        self.dir.join(ACTIVE_PROGRESS_FILE)
+    }
+
+    pub(super) fn clear(&self) {
+        let _ = clear_active_progress(&self.dir);
+    }
+}
+
+impl ProgressSink for FileProgressSink {
+    fn on_update(&self, snapshot: &ActiveRunProgress) {
+        let _ = replace_file(&self.dir, ACTIVE_PROGRESS_FILE, |file| {
+            serde_json::to_writer(file, snapshot).map_err(|e| e.to_string())
+        });
+    }
+}
+
+pub(super) fn clear_active_progress(state_dir: &std::path::Path) -> std::io::Result<()> {
+    match fs::remove_file(state_dir.join(ACTIVE_PROGRESS_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+struct ClearProgressGuard<'a>(&'a FileProgressSink);
+
+impl Drop for ClearProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
 
 fn runs_project_code(item: &Item, config: &Config) -> bool {
     matches!(item.manual.as_str(), "linux" | "workflow")
@@ -29,6 +72,7 @@ fn execute_workflow_request(
     host_registry: crate::isolation::hosts::HostRegistry,
     event: Option<&WorkflowEvent>,
     step_runner: &dyn StepRunner,
+    progress: Option<&dyn ProgressSink>,
 ) -> Result<Run> {
     if let Err(e) = limits.validate() {
         return Ok(Run {
@@ -97,12 +141,27 @@ fn execute_workflow_request(
         artifacts_dir,
         host_registry,
     };
-    let result = match event {
-        Some(event) => {
-            execute_workflow_plan_for_event(&plan, req, scope, event, &options, step_runner)
+    let owned_default;
+    let effective_event = match event {
+        Some(ev) => ev,
+        None => {
+            owned_default = WorkflowEvent {
+                event: crate::workflow::events::EventKind::Push,
+                sha: sha.to_owned(),
+                ..WorkflowEvent::default()
+            };
+            &owned_default
         }
-        None => execute_workflow_plan(&plan, req, scope, &options, step_runner),
     };
+    let result = execute_workflow_plan_for_event_with_progress(
+        &plan,
+        req,
+        scope,
+        effective_event,
+        &options,
+        step_runner,
+        progress,
+    );
     let log = format_run_text(&result);
     let passed = result.passed;
     let revision = result.revision.clone();
@@ -120,21 +179,7 @@ fn host_runnable_jobs(
     plan: &crate::workflow::WorkflowPlan,
     target_os: crate::workflow::HostOs,
 ) -> Vec<String> {
-    let mut jobs: Vec<&crate::workflow::JobPlan> = plan
-        .jobs
-        .iter()
-        .filter(|job| job.runner.host_os == target_os)
-        .collect();
-    if let Some(moved) = plan.default_job_selection() {
-        jobs.retain(|job| moved.contains(&job.id));
-    }
-    loop {
-        let ids: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
-        jobs.retain(|job| job.needs.iter().all(|need| ids.contains(need)));
-        if jobs.len() == ids.len() {
-            return ids;
-        }
-    }
+    crate::workflow::toolchain::host_runnable_jobs(plan, target_os)
 }
 
 /// Whether a push of `event` starts this workflow. The files a push changed are not
@@ -179,9 +224,23 @@ fn run_trusted_archive_workflows(
         ref_name: format!("refs/heads/{branch}"),
         ..WorkflowEvent::default()
     };
+    let explicit_pick = item
+        .workflow_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_paths: Vec<String> = if let Some(picked) = explicit_pick {
+        crate::workflow::snapshot::validate_direct_workflow_path(picked)?;
+        if !workflow_paths.iter().any(|p| p == picked) {
+            return Err(format!("Workflow '{picked}' was not found in this commit."));
+        }
+        vec![picked.to_owned()]
+    } else {
+        workflow_paths.to_vec()
+    };
     let mut notes = Vec::new();
     let mut runs = Vec::new();
-    for path in workflow_paths {
+    for path in &target_paths {
         let req = SnapshotRequest::Archive {
             archive_path: archive.to_string_lossy().into_owned(),
             workflow_path: path.clone(),
@@ -189,18 +248,26 @@ fn run_trusted_archive_workflows(
         let plan = crate::workflow::plan_from_snapshot(&req)?;
         // A file that could not be read at all has no jobs. Running it reports why.
         let unreadable = plan.jobs.is_empty() && !plan.launchable;
-        if !unreadable && !starts_on_push(&plan, &event) {
+        if explicit_pick.is_none() && !unreadable && !starts_on_push(&plan, &event) {
             notes.push(format!("{path}: a push to {branch} does not start it."));
             continue;
         }
         let jobs = host_runnable_jobs(&plan, policy.target_os);
         if !unreadable && jobs.is_empty() {
+            if explicit_pick.is_some() {
+                return Err(format!(
+                    "Workflow '{path}' has no job that can run on {} by itself.",
+                    policy.host_label
+                ));
+            }
             notes.push(format!(
                 "{path}: no job can run on {} by itself.",
                 policy.host_label
             ));
             continue;
         }
+        let sink = FileProgressSink::new(root());
+        let _clear = ClearProgressGuard(&sink);
         let run = execute_workflow_request(
             &req,
             &item.repo.name,
@@ -209,7 +276,7 @@ fn run_trusted_archive_workflows(
             config
                 .limits
                 .clone()
-                .unwrap_or_else(ResourceLimits::workflow_default),
+                .unwrap_or_else(|| ResourceLimits::from_workflow_level(config.level)),
             policy.allow_network_prep,
             policy.allow_unsandboxed,
             Some(jobs),
@@ -218,6 +285,7 @@ fn run_trusted_archive_workflows(
             crate::isolation::hosts::HostRegistry::default(),
             Some(&event),
             step_runner,
+            Some(&sink),
         )?;
         runs.push((path.clone(), run));
     }
@@ -357,7 +425,12 @@ fn run_trusted_linux_archive_with(
     step_runner: &dyn StepRunner,
 ) -> Result<Run> {
     let inspection = crate::workflow::snapshot::inspect_archive(archive)?;
-    if inspection.has_priism_script {
+    let explicit_pick = item
+        .workflow_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit_pick.is_none() && inspection.has_priism_script {
         let (stage, passed, log) = sandbox_fn(archive, config.level, true)?;
         return Ok(Run {
             sha: item.repo.sha.clone(),
@@ -367,7 +440,7 @@ fn run_trusted_linux_archive_with(
             workflow: None,
         });
     }
-    if inspection.workflow_paths.is_empty() {
+    if explicit_pick.is_none() && inspection.workflow_paths.is_empty() {
         let (stage, passed, log) = sandbox_fn(archive, config.level, false)?;
         return Ok(Run {
             sha: item.repo.sha.clone(),
@@ -454,7 +527,7 @@ fn execute_item_with_runner(
             .limits
             .clone()
             .or_else(|| config.limits.clone())
-            .unwrap_or_else(ResourceLimits::workflow_default);
+            .unwrap_or_else(|| ResourceLimits::from_workflow_level(config.level));
         let artifacts_dir = snapshot
             .artifacts_dir
             .as_deref()
@@ -469,6 +542,8 @@ fn execute_item_with_runner(
             crate::isolation::hosts::HostRegistry::local_os(),
             remote_adapters,
         );
+        let sink = FileProgressSink::new(root());
+        let _clear = ClearProgressGuard(&sink);
         return execute_workflow_request(
             &req,
             &item.repo.name,
@@ -483,6 +558,7 @@ fn execute_item_with_runner(
             host_registry,
             None,
             step_runner,
+            Some(&sink),
         );
     }
 
@@ -877,6 +953,124 @@ mod tests {
         assert_eq!(wf.revision, sha);
         assert_eq!(wf.jobs.len(), 1);
         assert!(persisted.running.is_none());
+        assert!(
+            !state_dir.path().join(ACTIVE_PROGRESS_FILE).exists(),
+            "active-progress.json must be removed once the run finishes"
+        );
+    }
+
+    #[test]
+    fn file_progress_sink_writes_valid_json_and_clears_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = FileProgressSink::new(dir.path().to_path_buf());
+        let (repo, sha) = workflow_repo(&format!(
+            "name: Live\non: push\njobs:\n  check:\n    runs-on: {HOST_LABEL}\n    steps:\n      - name: Echo\n        run: echo ok\n"
+        ));
+        let cache = tempfile::tempdir().unwrap();
+        let saw_running_file = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_clone = Arc::clone(&saw_running_file);
+        let progress_path = sink.path();
+
+        struct InspectingSession {
+            progress_path: PathBuf,
+            saw_running_file: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl JobSession for InspectingSession {
+            fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
+                Vec::new()
+            }
+            fn run_step(
+                &mut self,
+                _job: &JobPlan,
+                _step: &StepPlan,
+                _remaining_timeout_secs: u64,
+            ) -> StepOutcome {
+                let raw = fs::read_to_string(&self.progress_path).unwrap();
+                let parsed: ActiveRunProgress = serde_json::from_str(&raw).unwrap();
+                assert!(!parsed.finished);
+                assert_eq!(
+                    parsed.jobs[0].state,
+                    crate::workflow::exec::LiveJobState::Running
+                );
+                assert_eq!(
+                    parsed.jobs[0].steps[0].state,
+                    crate::workflow::exec::LiveStepState::Running
+                );
+                self.saw_running_file.store(true, Ordering::SeqCst);
+                StepOutcome {
+                    status: StepStatus::Passed,
+                    exit_code: Some(0),
+                    failure_kind: None,
+                    elapsed_ms: 2,
+                    output: "ok".into(),
+                    truncated: false,
+                }
+            }
+        }
+        struct InspectingRunner {
+            progress_path: PathBuf,
+            saw_running_file: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl StepRunner for InspectingRunner {
+            fn open_job(
+                &self,
+                _plan: &WorkflowPlan,
+                _job: &JobPlan,
+                _req: &SnapshotRequest,
+                _scope: &str,
+                _effective_limits: &ResourceLimits,
+                _options: &ExecOptions,
+            ) -> std::result::Result<Box<dyn JobSession>, String> {
+                Ok(Box::new(InspectingSession {
+                    progress_path: self.progress_path.clone(),
+                    saw_running_file: Arc::clone(&self.saw_running_file),
+                }))
+            }
+        }
+
+        let runner = InspectingRunner {
+            progress_path: progress_path.clone(),
+            saw_running_file: saw_clone,
+        };
+        {
+            let _guard = ClearProgressGuard(&sink);
+            let run = execute_workflow_request(
+                &SnapshotRequest::GitCommit {
+                    repo_path: repo.path().to_string_lossy().into_owned(),
+                    revision: sha.clone(),
+                    workflow_path: DEFAULT_WORKFLOW_PATH.into(),
+                },
+                "o/r",
+                &sha,
+                cache.path().to_path_buf(),
+                ResourceLimits::workflow_default(),
+                false,
+                false,
+                None,
+                Default::default(),
+                None,
+                Default::default(),
+                None,
+                &runner,
+                Some(&sink),
+            )
+            .unwrap();
+            assert!(run.passed);
+            assert!(saw_running_file.load(Ordering::SeqCst));
+
+            let raw = fs::read_to_string(&progress_path).unwrap();
+            let final_snapshot: ActiveRunProgress = serde_json::from_str(&raw).unwrap();
+            assert!(final_snapshot.finished);
+            assert_eq!(final_snapshot.passed, Some(true));
+            assert_eq!(
+                final_snapshot.jobs[0].steps[0].state,
+                crate::workflow::exec::LiveStepState::Passed
+            );
+        }
+        assert!(
+            !progress_path.exists(),
+            "active-progress.json must be deleted when ClearProgressGuard drops"
+        );
     }
 
     /// GitHub skips the guarded job, so if this machine skipped it too, or ran the
@@ -911,6 +1105,7 @@ mod tests {
                 Default::default(),
                 None,
                 &runner,
+                None,
             )
             .unwrap();
             run.workflow

@@ -93,24 +93,59 @@ pub(super) fn download_artifact(
     }
 }
 
-/// Reads a child's stream to its end, keeping only the tail in `buf`.
-pub(super) fn drain<R: Read + Send + 'static>(
+/// Callback receiving throttled `(output_tail, truncated)` snapshots during live step output.
+pub(super) type OutputCallback = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+/// Reads a child's stream to its end, keeping only the tail in `buf` and
+/// forwarding throttled snapshots to `on_chunk` at most once per
+/// `PROGRESS_FLUSH_MIN_INTERVAL_MS` (plus a final flush on EOF).
+pub(super) fn drain_with_callback<R: Read + Send + 'static>(
     stream: Option<R>,
     buf: Arc<Mutex<TailBuffer>>,
+    on_chunk: Option<OutputCallback>,
 ) -> std::thread::JoinHandle<()> {
+    let min_interval = std::time::Duration::from_millis(
+        crate::workflow::exec::PROGRESS_FLUSH_MIN_INTERVAL_MS,
+    );
     std::thread::spawn(move || {
         let Some(mut s) = stream else { return };
         let mut chunk = [0u8; 4096];
+        let mut last_flush: Option<Instant> = None;
+        let mut dirty = false;
         loop {
             match s.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if let Ok(mut guard) = buf.lock() {
+                    let snapshot = if let Ok(mut guard) = buf.lock() {
                         guard.push(&chunk[..n]);
+                        dirty = true;
+                        let should_flush = on_chunk.is_some()
+                            && last_flush
+                                .map_or(true, |prev| prev.elapsed() >= min_interval);
+                        if should_flush {
+                            last_flush = Some(Instant::now());
+                            dirty = false;
+                            Some(guard.snapshot())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let (Some(cb), Some((text, truncated))) = (&on_chunk, snapshot) {
+                        cb(&text, truncated);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
+            }
+        }
+        if dirty {
+            if let Some(cb) = &on_chunk {
+                let snapshot = buf.lock().ok().map(|guard| guard.snapshot());
+                if let Some((text, truncated)) = snapshot {
+                    cb(&text, truncated);
+                }
             }
         }
     })
@@ -154,12 +189,12 @@ impl TailBuffer {
         }
     }
 
-    pub(super) fn finish(self) -> (String, bool) {
+    pub(super) fn snapshot(&self) -> (String, bool) {
         if self.omitted == 0 {
-            let raw: Vec<u8> = self.data.into_iter().collect();
+            let raw: Vec<u8> = self.data.iter().copied().collect();
             return (String::from_utf8_lossy(&raw).into_owned(), false);
         }
-        let raw: Vec<u8> = self.data.into_iter().collect();
+        let raw: Vec<u8> = self.data.iter().copied().collect();
         let marker_guess = format!(
             "[output truncated: omitted {} leading bytes]\n",
             self.omitted
@@ -180,6 +215,10 @@ impl TailBuffer {
         out.push_str(&marker);
         out.push_str(&String::from_utf8_lossy(&raw[start..]));
         (out, true)
+    }
+
+    pub(super) fn finish(self) -> (String, bool) {
+        self.snapshot()
     }
 }
 
@@ -564,4 +603,77 @@ pub(super) fn plain_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Duration;
+
+    struct ChunkedReader {
+        chunks: VecDeque<(Duration, Vec<u8>)>,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some((delay, data)) = self.chunks.pop_front() else {
+                return Ok(0);
+            };
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            if n < data.len() {
+                self.chunks.push_front((Duration::ZERO, data[n..].to_vec()));
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn drain_with_callback_forwards_throttled_chunks_and_flushes_eof() {
+        let buf = Arc::new(Mutex::new(TailBuffer::new(1024)));
+        let seen = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let reader = ChunkedReader {
+            chunks: VecDeque::from([
+                (Duration::ZERO, b"first\n".to_vec()),
+                // Inside 250ms throttle window: coalesced into the EOF flush.
+                (Duration::from_millis(10), b"second\n".to_vec()),
+            ]),
+        };
+
+        let handle = drain_with_callback(
+            Some(reader),
+            Arc::clone(&buf),
+            Some(Arc::new(move |text, truncated| {
+                seen_cb.lock().unwrap().push((text.to_owned(), truncated));
+            })),
+        );
+        handle.join().unwrap();
+
+        let events = seen.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "expected initial + final EOF flush: {events:?}");
+        assert_eq!(events[0], ("first\n".to_owned(), false));
+        assert_eq!(events[1], ("first\nsecond\n".to_owned(), false));
+
+        let final_buf = Arc::try_unwrap(buf).ok().unwrap().into_inner().unwrap();
+        assert_eq!(final_buf.finish(), ("first\nsecond\n".to_owned(), false));
+    }
+
+    #[test]
+    fn drain_with_callback_none_captures_tail_and_marks_truncated() {
+        let buf = Arc::new(Mutex::new(TailBuffer::new(64)));
+        let payload = vec![b'x'; 200];
+        let handle = drain_with_callback(Some(Cursor::new(payload)), Arc::clone(&buf), None);
+        handle.join().unwrap();
+
+        let final_buf = Arc::try_unwrap(buf).ok().unwrap().into_inner().unwrap();
+        let (text, truncated) = final_buf.finish();
+        assert!(truncated);
+        assert!(text.starts_with("[output truncated:"));
+        assert!(text.ends_with("xxxx"));
+    }
 }

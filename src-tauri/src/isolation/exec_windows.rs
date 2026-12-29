@@ -10,8 +10,8 @@
 //! signed-in account.
 
 use super::exec_common::{
-    download_artifact, drain, materialize_snapshot, passed, plain_path, runner_error,
-    upload_artifact, validate_working_dir, TailBuffer,
+    download_artifact, drain_with_callback, materialize_snapshot, passed, plain_path,
+    runner_error, upload_artifact, validate_working_dir, OutputCallback, TailBuffer,
 };
 use super::jail_windows::{self, JailSpec, JobDrive};
 use super::{ensure_private_dir, JobCacheLayout};
@@ -115,6 +115,27 @@ const RESERVED_ENV: &[&str] = &[
 ];
 
 pub struct WindowsStepRunner;
+
+#[allow(dead_code)] // Constructed via isolation::default_host_check in Wave B.
+pub struct WindowsHostCheck;
+
+impl crate::workflow::toolchain::HostEnvironmentCheck for WindowsHostCheck {
+    fn host_os(&self) -> HostOs {
+        HostOs::Windows
+    }
+
+    fn check_shell(&self, shell: &str, jailed: bool) -> Result<(), String> {
+        find_shell(shell)?;
+        if jailed && matches!(shell, "bash" | "sh") {
+            git_works_in_jail()?;
+        }
+        Ok(())
+    }
+
+    fn check_jail(&self) -> Option<String> {
+        jail_windows::unavailable()
+    }
+}
 
 impl StepRunner for WindowsStepRunner {
     fn open_job(
@@ -365,6 +386,7 @@ impl StepRunner for WindowsStepRunner {
             venv_ready: false,
             step_files: None,
             extra_path: Vec::new(),
+            output_callback: None,
             job_tmp,
         };
         if session.tool(ToolKind::Go).is_some() {
@@ -406,11 +428,16 @@ struct WindowsJobSession {
     step_files: Option<StepFiles>,
     /// Folders that steps added through `GITHUB_PATH`, newest first.
     extra_path: Vec<PathBuf>,
+    output_callback: Option<OutputCallback>,
 }
 
 impl JobSession for WindowsJobSession {
     fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
         self.resolved_tools.clone()
+    }
+
+    fn set_step_output_callback(&mut self, cb: Option<OutputCallback>) {
+        self.output_callback = cb;
     }
 
     fn artifacts(&self) -> Vec<ArtifactRecord> {
@@ -510,7 +537,13 @@ impl WindowsJobSession {
         let Some(jail) = &self.jail else {
             let mut cmd = cmd;
             cmd.current_dir(cwd);
-            return run_in_job(cmd, &self.limits, timeout_secs);
+            return run_limited_with_callback(
+                cmd,
+                &self.limits,
+                timeout_secs,
+                false,
+                self.output_callback.clone(),
+            );
         };
         let text = |p: &Path| p.to_string_lossy().into_owned();
         let error_file = self.job_tmp.path().join("jail-error");
@@ -546,7 +579,13 @@ impl WindowsJobSession {
             Err(e) => return runner_error(format!("Failed to prepare the jail: {e}")),
         };
         helper.arg(jail_windows::COMMAND).arg(&spec_file);
-        let outcome = run_limited(helper, &self.limits, timeout_secs, true);
+        let outcome = run_limited_with_callback(
+            helper,
+            &self.limits,
+            timeout_secs,
+            true,
+            self.output_callback.clone(),
+        );
         match fs::read_to_string(&error_file) {
             Ok(reason) => runner_error(format!(
                 "The jail could not start, so the step did not run: {reason}"
@@ -601,7 +640,13 @@ impl WindowsJobSession {
         // folder behind the job's drive. It is safe there: it runs only this
         // computer's Python, before any step of the project has run.
         cmd.current_dir(self.dir("temp"));
-        let outcome = run_in_job(cmd, &self.limits, timeout_secs);
+        let outcome = run_limited_with_callback(
+            cmd,
+            &self.limits,
+            timeout_secs,
+            false,
+            self.output_callback.clone(),
+        );
         if outcome.status != StepStatus::Passed {
             return Err(StepOutcome {
                 status: StepStatus::RunnerError,
@@ -1242,15 +1287,17 @@ fn resume(pid: u32) -> io::Result<()> {
     Err(io::Error::other("The new process has no thread."))
 }
 
+#[cfg(test)]
 fn run_in_job(cmd: Command, limits: &ResourceLimits, timeout_secs: u64) -> StepOutcome {
-    run_limited(cmd, limits, timeout_secs, false)
+    run_limited_with_callback(cmd, limits, timeout_secs, false, None)
 }
 
-fn run_limited(
+fn run_limited_with_callback(
     mut cmd: Command,
     limits: &ResourceLimits,
     timeout_secs: u64,
     jailed: bool,
+    on_chunk: Option<OutputCallback>,
 ) -> StepOutcome {
     let start = Instant::now();
     let deadline = Duration::from_secs(timeout_secs);
@@ -1271,8 +1318,8 @@ fn run_limited(
 
     let buffer = Arc::new(Mutex::new(TailBuffer::new(MAX_STEP_OUTPUT_BYTES)));
     let readers = [
-        drain(child.stdout.take(), Arc::clone(&buffer)),
-        drain(child.stderr.take(), Arc::clone(&buffer)),
+        drain_with_callback(child.stdout.take(), Arc::clone(&buffer), on_chunk.clone()),
+        drain_with_callback(child.stderr.take(), Arc::clone(&buffer), on_chunk),
     ];
 
     let mut timed_out = false;

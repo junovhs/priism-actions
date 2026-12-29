@@ -3,8 +3,8 @@
 //! offline `systemd-run --user` + `/usr/bin/bwrap` sandboxes.
 
 use super::exec_common::{
-    download_artifact, drain, materialize_snapshot, runner_error, upload_artifact,
-    validate_working_dir, TailBuffer,
+    download_artifact, drain_with_callback, materialize_snapshot, runner_error, upload_artifact,
+    validate_working_dir, OutputCallback, TailBuffer,
 };
 use super::{
     default_backend, ensure_private_dir, prepare_workflow_jobs, JobCacheLayout, JobPrepStatus,
@@ -100,6 +100,59 @@ const RESERVED_ENV_KEYS: &[&str] = &[
 ];
 
 pub struct LinuxStepRunner;
+
+#[allow(dead_code)] // Constructed via isolation::default_host_check in Wave B.
+pub struct LinuxHostCheck;
+
+impl crate::workflow::toolchain::HostEnvironmentCheck for LinuxHostCheck {
+    fn host_os(&self) -> crate::workflow::HostOs {
+        crate::workflow::HostOs::Linux
+    }
+
+    fn check_shell(&self, shell: &str, _jailed: bool) -> Result<(), String> {
+        match shell {
+            "sh" => {
+                if Path::new("/bin/sh").exists() {
+                    Ok(())
+                } else {
+                    Err("Required shell '/bin/sh' was not found.".to_owned())
+                }
+            }
+            "bash" => {
+                if Path::new("/usr/bin/bash").exists() || Path::new("/bin/bash").exists() {
+                    Ok(())
+                } else {
+                    Err("Required shell 'bash' was not found.".to_owned())
+                }
+            }
+            other => Err(format!("Unsupported shell '{other}' on Linux.")),
+        }
+    }
+
+    fn check_jail(&self) -> Option<String> {
+        if !Path::new("/usr/bin/bwrap").is_file() {
+            return Some(
+                "Linux sandbox tool '/usr/bin/bwrap' was not found. Install bubblewrap to run isolated workflows."
+                    .to_owned(),
+            );
+        }
+        match Command::new("systemd-run")
+            .args(["--user", "--version"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => None,
+            Ok(status) => Some(format!(
+                "systemd user runner ('systemd-run --user') exited with status {status}."
+            )),
+            Err(e) => Some(format!(
+                "systemd user runner ('systemd-run --user') is unavailable: {e}"
+            )),
+        }
+    }
+}
 
 impl LinuxStepRunner {
     fn open_job_with_resolver(
@@ -359,6 +412,7 @@ impl LinuxStepRunner {
             venv_ready: false,
             step_files: None,
             extra_path: Vec::new(),
+            output_callback: None,
         }))
     }
 }
@@ -417,11 +471,16 @@ struct LinuxJobSession {
     step_files: Option<StepFiles>,
     /// Folders that steps added through `GITHUB_PATH`, newest first.
     extra_path: Vec<String>,
+    output_callback: Option<OutputCallback>,
 }
 
 impl JobSession for LinuxJobSession {
     fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
         self.resolved_tools.clone()
+    }
+
+    fn set_step_output_callback(&mut self, cb: Option<OutputCallback>) {
+        self.output_callback = cb;
     }
 
     fn artifacts(&self) -> Vec<ArtifactRecord> {
@@ -538,7 +597,12 @@ impl LinuxJobSession {
                 &tool_exe,
             ]);
 
-        let res = run_step_command(cmd, step_limits.timeout_secs, start);
+        let res = run_step_command(
+            cmd,
+            step_limits.timeout_secs,
+            start,
+            self.output_callback.clone(),
+        );
         if res.status == StepStatus::Passed {
             self.venv_ready = true;
             let version_line = format!(
@@ -955,7 +1019,12 @@ impl LinuxJobSession {
             ]);
         }
 
-        run_step_command(cmd, step_limits.timeout_secs, start)
+        run_step_command(
+            cmd,
+            step_limits.timeout_secs,
+            start,
+            self.output_callback.clone(),
+        )
     }
 
     fn step_limits(&self, remaining_timeout_secs: u64) -> ResourceLimits {
@@ -1153,7 +1222,12 @@ fn build_offline_sandbox_cmd(
     cmd
 }
 
-fn run_step_command(mut cmd: Command, timeout_secs: u64, start: Instant) -> StepOutcome {
+fn run_step_command(
+    mut cmd: Command,
+    timeout_secs: u64,
+    start: Instant,
+    on_chunk: Option<OutputCallback>,
+) -> StepOutcome {
     let mut child = match cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1165,8 +1239,8 @@ fn run_step_command(mut cmd: Command, timeout_secs: u64, start: Instant) -> Step
     };
 
     let shared = Arc::new(Mutex::new(TailBuffer::new(MAX_STEP_OUTPUT_BYTES)));
-    let out_handle = drain(child.stdout.take(), Arc::clone(&shared));
-    let err_handle = drain(child.stderr.take(), Arc::clone(&shared));
+    let out_handle = drain_with_callback(child.stdout.take(), Arc::clone(&shared), on_chunk.clone());
+    let err_handle = drain_with_callback(child.stderr.take(), Arc::clone(&shared), on_chunk);
 
     let wait_res = child.wait();
     let _ = out_handle.join();

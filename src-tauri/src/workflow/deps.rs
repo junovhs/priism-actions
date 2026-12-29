@@ -767,7 +767,7 @@ fn join_rel(dir: &str, file: &str) -> String {
     }
 }
 
-fn read_snapshot_file(req: &SnapshotRequest, rel_path: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_snapshot_file(req: &SnapshotRequest, rel_path: &str) -> Result<Vec<u8>, String> {
     let rel_path = validate_workflow_path(rel_path)?;
     match req {
         SnapshotRequest::GitCommit {

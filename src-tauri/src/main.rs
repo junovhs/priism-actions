@@ -1,6 +1,7 @@
 // The installed app must not open a console window beside its own.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod desktop_ipc;
 mod github;
 mod isolation;
 mod runner;
@@ -3111,6 +3112,10 @@ fn main() {
         std::process::exit(1)
     }
     tauri::Builder::default()
+        .setup(|app| {
+            desktop_ipc::spawn_progress_watcher(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             account,
             login,
@@ -3119,7 +3124,13 @@ fn main() {
             runner::preview,
             runner::control,
             workflow_plan,
-            usage::usage_review
+            usage::usage_review,
+            desktop_ipc::workflow_list,
+            desktop_ipc::workflow_preflight,
+            desktop_ipc::migration_status,
+            desktop_ipc::migration_preview,
+            desktop_ipc::migration_apply,
+            desktop_ipc::migration_rollback
         ])
         .run(tauri::generate_context!())
         .expect("desktop runtime");

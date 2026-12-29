@@ -33,6 +33,30 @@ impl ResourceLimits {
         }
     }
 
+    /// UI budget presets (0 = 1 CPU / 2 GiB, 1 = 2 CPU / 4 GiB, 2 = 4 CPU / 8 GiB, 900s timeout).
+    pub fn from_workflow_level(level: usize) -> Self {
+        match level.min(2) {
+            0 => Self {
+                cpu_cores: 1,
+                memory_mib: 2048,
+                timeout_secs: 900,
+                tasks_max: 256,
+            },
+            1 => Self {
+                cpu_cores: 2,
+                memory_mib: 4096,
+                timeout_secs: 900,
+                tasks_max: 256,
+            },
+            _ => Self {
+                cpu_cores: 4,
+                memory_mib: 8192,
+                timeout_secs: 900,
+                tasks_max: 512,
+            },
+        }
+    }
+
     /// Default limits for workflow dependency prep and job execution.
     /// Uses a 15-minute timeout rather than assuming 5 minutes.
     pub fn workflow_default() -> Self {
@@ -125,6 +149,44 @@ mod tests {
             }
         );
         assert_eq!(ResourceLimits::from_level(9), ResourceLimits::from_level(2));
+    }
+
+    #[test]
+    fn from_workflow_level_maps_presets_and_clamps() {
+        assert_eq!(
+            ResourceLimits::from_workflow_level(0),
+            ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 2048,
+                timeout_secs: 900,
+                tasks_max: 256,
+            }
+        );
+        assert_eq!(
+            ResourceLimits::from_workflow_level(1),
+            ResourceLimits {
+                cpu_cores: 2,
+                memory_mib: 4096,
+                timeout_secs: 900,
+                tasks_max: 256,
+            }
+        );
+        assert_eq!(
+            ResourceLimits::from_workflow_level(2),
+            ResourceLimits {
+                cpu_cores: 4,
+                memory_mib: 8192,
+                timeout_secs: 900,
+                tasks_max: 512,
+            }
+        );
+        assert_eq!(
+            ResourceLimits::from_workflow_level(99),
+            ResourceLimits::from_workflow_level(2)
+        );
+        for level in 0..=2 {
+            ResourceLimits::from_workflow_level(level).validate().unwrap();
+        }
     }
 
     #[test]

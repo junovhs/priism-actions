@@ -16,7 +16,7 @@ Build on the target OS with GitHub CLI, the Tauri build prerequisites, Rust and 
 
 1. Install the amd64 Debian package, or build from source below. Open **Priism Actions**. The app uses the active github.com account in GitHub CLI. If needed, click **Sign in with GitHub**, finish the terminal and browser flow, then click **Refresh account**.
 2. Your username appears automatically. Enter an organization you belong to instead, or type `owner/repository` to watch just one project. Priism Actions watches one scope at a time.
-3. Pick a Linux limit. One CPU equivalent and 1 GiB of memory is the starting point. Choose automatic checks. The default runs built-in source checks only.
+3. Pick a job limit preset (available on both Linux and Windows: 1 CPU / 2 GiB, 2 CPU / 4 GiB, or 4 CPU / 8 GiB, with a 900-second timeout). Choose automatic checks. The default runs built-in source checks only.
 4. Click **Go online**. The first scan records the current commits. It does not download every project. Use the repository search to run an immediate check. Expand any result to see its output.
 5. Close the window. The service stays online and starts with the user session. **Pause & edit** stops the service and disables automatic startup. To migrate to an organization, pause, replace the username with the organization name and go online again. Switching scope replaces the local watch list and history.
 
@@ -43,7 +43,7 @@ Priism Actions reads the whole workflow before it starts anything. If a job need
 
 - **Expressions:** `${{ }}` works in commands, `env`, `with`, names, `if` and job `outputs`. The `github`, `env`, `inputs`, `matrix`, `needs`, `steps`, `job` and `runner` values work, along with `contains`, `startsWith`, `endsWith`, `format`, `join`, `toJSON` and `fromJSON`. `hashFiles`, `vars` and most of `github.event` do not.
 - **Passing values on:** steps can write to `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STEP_SUMMARY`. Jobs can pass outputs to the jobs that need them.
-- **Actions:** `actions/checkout`, `setup-python`, `setup-node`, `upload-artifact` and `download-artifact`, and `dtolnay/rust-toolchain`. Priism Actions does their work itself and never downloads or runs an action's code.
+- **Actions:** `actions/checkout`, `setup-python`, `setup-node`, `setup-go`, `astral-sh/setup-uv`, `taiki-e/install-action`, `upload-artifact` and `download-artifact`, and `dtolnay/rust-toolchain`. Priism Actions does their work itself and never downloads or runs an action's code.
 - **Caches:** `actions/cache` and `Swatinem/rust-cache` steps pass without restoring or saving anything. The job still works, but takes longer. This stops one job leaving something bad for the next.
 - **Secrets:** never given to a job. A job that asks for one, or for `github.token`, does not start.
 - **Pull requests:** whoever opens one picks its branch name. If the name has characters a shell could run as code, a command that includes it is not run.
@@ -52,9 +52,17 @@ Priism Actions reads the whole workflow before it starts anything. If a job need
 
 To see how many real workflows this version can run, use `scripts/workflow-corpus.py`. It plans about 200 from well-known public projects and runs none of them.
 
+## Desktop workflow picker, live progress and pre-flight checks
+
+When you approve a manual run on Linux or Windows in the desktop app:
+
+- **Workflow picker:** lists every `.github/workflows/*.{yml,yaml}` file found at the reviewed commit. Leave it on **Automatic** to run all matching push workflows, or pick one workflow to run only that file (bypassing `priism-actions.sh` precedence and push-trigger filters while still enforcing host OS matching).
+- **Pre-flight checks:** when you pick a workflow, Priism Actions checks required tools (Python, Node, Rust, Go, uv and CLI tools), shells and sandbox availability before launch, showing missing items inline.
+- **Live progress:** while a workflow runs, the worker atomically updates `<state_dir>/active-progress.json` on job/step state changes and throttled output chunks (every 250 ms). The desktop app watches that file and streams `workflow-progress` events into the **Live run** panel with a job/step timeline and collapsible live log tail. Opening the app mid-run reads the current snapshot immediately. Stale progress files are cleared on completion and worker recovery.
+
 ## Moving a job off GitHub
 
-Running a workflow here does not stop GitHub from running it too. To move a job, preview the change, read the diff, then approve that exact preview.
+Running a workflow here does not stop GitHub from running it too. To move a job, use the **Move jobs off GitHub** panel in the desktop app (pick a local repository folder, select workflows and jobs, review the diff and warnings, confirm the preview digest, then apply or roll back active switches in one click), or run the CLI commands directly:
 
 ```sh
 priism-actions --workflow-migrate preview --workflow-file .github/workflows/ci.yml --jobs lint --required-check "NAME"
@@ -101,7 +109,7 @@ The jail is a Windows app container, started with Microsoft's open-source [MXC](
 
 **To run without the jail, add `--unsandboxed`.** The job then runs as your Windows account and can reach your files and the network. Only use it for projects you trust.
 
-Either way, each step gets CPU, memory, process and time limits, and anything it leaves running is ended. Your environment variables stay out of it.
+Either way, each step gets CPU, memory, process and time limits (configured by the Windows job limit preset in the app or explicit `ResourceLimits`), and anything it leaves running is ended. Your environment variables stay out of it.
 
 Steps use PowerShell 7 unless the workflow names another shell, as on GitHub. `powershell`, `cmd`, `bash` and `sh` also work. Bash comes from Git for Windows. Install the Python, Node and Rust versions the workflow asks for. If one is missing, the job stops before it starts and lists it. Linux and macOS jobs in the same workflow are reported as having no host here.
 

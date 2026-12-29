@@ -198,14 +198,9 @@ fn read_git_blob(repo_path: &str, object_spec: &str) -> Result<Vec<u8>, String> 
     Ok(bytes)
 }
 
-fn load_from_git(
-    repo_path: &str,
-    revision: &str,
-    workflow_path: &str,
-) -> Result<LoadedWorkflow, String> {
+fn resolve_git_commit_sha(repo_path: &str, revision: &str) -> Result<String, String> {
     validate_local_path(repo_path, "Repository path")?;
     let revision = validate_revision(revision)?;
-    let workflow_path = validate_workflow_path(workflow_path)?;
 
     let commit_expr = format!("{revision}^{{commit}}");
     let commit_sha = run_git_capture(
@@ -221,6 +216,16 @@ fn load_from_git(
             "Resolved git commit SHA is invalid for revision '{revision}': {commit_sha}"
         ));
     }
+    Ok(commit_sha)
+}
+
+fn load_from_git(
+    repo_path: &str,
+    revision: &str,
+    workflow_path: &str,
+) -> Result<LoadedWorkflow, String> {
+    let workflow_path = validate_workflow_path(workflow_path)?;
+    let commit_sha = resolve_git_commit_sha(repo_path, revision)?;
 
     let object_spec = format!("{commit_sha}:{workflow_path}");
     let object_type = run_git_capture(repo_path, &["cat-file", "-t", &object_spec], "cat-file -t")?;
@@ -380,9 +385,84 @@ fn is_direct_workflow_file(path: &str) -> bool {
     })
 }
 
+/// Validates that `path` is a safe relative path directly inside `.github/workflows/`
+/// ending in `.yml` or `.yaml`.
+pub fn validate_direct_workflow_path(path: &str) -> Result<String, String> {
+    let normalized = validate_workflow_path(path)?;
+    if !is_direct_workflow_file(&normalized) {
+        return Err(format!(
+            "Workflow path '{path}' must be a direct .yml or .yaml file inside .github/workflows/."
+        ));
+    }
+    Ok(normalized)
+}
+
 /// Every workflow file in a GitHub source archive, in name order.
 pub fn archive_workflow_paths(archive: &Path) -> Result<Vec<String>, String> {
     inspect_archive(archive).map(|inspection| inspection.workflow_paths)
+}
+
+/// Lists direct `.yml`/`.yaml` workflow files in `.github/workflows/` at a pinned git revision.
+/// Returns sorted, validated paths; missing `.github/workflows` returns `Ok(vec![])`.
+pub fn git_workflow_paths(repo_path: &str, revision: &str) -> Result<Vec<String>, String> {
+    let commit_sha = resolve_git_commit_sha(repo_path, revision)?;
+    let output = run_git_capture(
+        repo_path,
+        &["ls-tree", "--name-only", &commit_sha, "--", ".github/workflows/"],
+        "ls-tree",
+    )?;
+    let mut paths = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if is_direct_workflow_file(trimmed) {
+            paths.insert(validate_workflow_path(trimmed)?);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+/// Lists regular `.yml`/`.yaml` workflow files directly in `<repo_path>/.github/workflows`.
+/// Returns sorted, validated paths; missing directory returns `Ok(vec![])`.
+pub fn dir_workflow_paths(repo_path: &str) -> Result<Vec<String>, String> {
+    validate_local_path(repo_path, "Repository path")?;
+    let wf_dir = Path::new(repo_path).join(".github").join("workflows");
+    let entries = match std::fs::read_dir(&wf_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to read workflow directory '{}': {e}",
+                wf_dir.display()
+            ));
+        }
+    };
+    let mut paths = std::collections::BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "Failed to inspect entry in workflow directory '{}': {e}",
+                wf_dir.display()
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            format!(
+                "Failed to inspect entry type in workflow directory '{}': {e}",
+                wf_dir.display()
+            )
+        })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !(name.ends_with(".yml") || name.ends_with(".yaml")) {
+            continue;
+        }
+        let rel = format!(".github/workflows/{name}");
+        paths.insert(validate_workflow_path(&rel)?);
+    }
+    Ok(paths.into_iter().collect())
 }
 
 fn normalize_tar_entry_path(path: &Path) -> Option<String> {
@@ -832,5 +912,58 @@ mod tests {
         // Oversize expanded archive rejected when limit reaches 0.
         let err = inspect_archive_reader(unprefixed.as_slice(), 128).unwrap_err();
         assert!(err.contains("expanded size limit"), "{err}");
+    }
+
+    #[test]
+    fn git_and_dir_workflow_paths_discover_direct_yaml_only() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+
+        // Missing .github/workflows returns empty Vec for dir_workflow_paths.
+        let repo_str = repo.to_string_lossy().into_owned();
+        assert!(dir_workflow_paths(&repo_str).unwrap().is_empty());
+
+        fs::write(repo.join("README.md"), "empty").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "no workflows yet"]);
+        assert!(git_workflow_paths(&repo_str, "HEAD").unwrap().is_empty());
+
+        // Add multiple .yml/.yaml files, a nested subdir workflow, and a non-YAML file.
+        let wf_dir = repo.join(".github/workflows");
+        fs::create_dir_all(wf_dir.join("nested")).unwrap();
+        fs::write(wf_dir.join("z.yaml"), "on: push\n").unwrap();
+        fs::write(wf_dir.join("a.yml"), "on: push\n").unwrap();
+        fs::write(wf_dir.join("notes.txt"), "ignore me").unwrap();
+        fs::write(wf_dir.join("nested/ignored.yml"), "on: push\n").unwrap();
+
+        let expected = vec![
+            ".github/workflows/a.yml".to_owned(),
+            ".github/workflows/z.yaml".to_owned(),
+        ];
+        assert_eq!(dir_workflow_paths(&repo_str).unwrap(), expected);
+
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "add workflows"]);
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+        assert_eq!(git_workflow_paths(&repo_str, &head).unwrap(), expected);
+
+        // Worktree additions after commit do not affect git_workflow_paths.
+        fs::write(wf_dir.join("dirty.yml"), "on: push\n").unwrap();
+        assert_eq!(git_workflow_paths(&repo_str, &head).unwrap(), expected);
+        assert_eq!(
+            dir_workflow_paths(&repo_str).unwrap(),
+            vec![
+                ".github/workflows/a.yml".to_owned(),
+                ".github/workflows/dirty.yml".to_owned(),
+                ".github/workflows/z.yaml".to_owned(),
+            ]
+        );
+
+        // Flag-like revision rejected.
+        assert!(git_workflow_paths(&repo_str, "-flag").is_err());
     }
 }

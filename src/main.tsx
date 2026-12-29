@@ -17,96 +17,19 @@ import {
 import { trackSheen, stagger } from "./motion";
 import { Presence } from "./Presence";
 import { UsageReview } from "./UsageReview";
+import { LiveProgress } from "./LiveProgress";
+import { MigrationPanel } from "./MigrationPanel";
+import type {
+  PreflightReport,
+  Preview,
+  Repo,
+  Run,
+  Selection,
+  Status,
+  Trust,
+  WorkflowSummary,
+} from "./types";
 import "./styles.css";
-
-type Repo = { name: string; id: string; sha: string; private: boolean };
-type Trust =
-  | { mode: "safe" | "owner" }
-  | { mode: "selected"; repositories: Record<string, boolean> };
-type Preview = { identity: string; projects: Repo[] };
-type Selection = { session: string; repo: Repo; queued: number };
-type Item = { repo: Repo; queued: number; retry: number };
-type StepStatus = "passed" | "failed" | "skipped" | "runner_error";
-type JobStatus = "passed" | "failed" | "skipped" | "runner_error";
-type FailureKind = "project" | "runner";
-type ResolvedToolSummary = {
-  kind: string;
-  requested: string;
-  resolved_version: string;
-};
-type StepRunResult = {
-  index: number;
-  id?: string | null;
-  name?: string | null;
-  kind: string;
-  command?: string | null;
-  working_directory?: string | null;
-  status: StepStatus;
-  exit_code?: number | null;
-  failure_kind?: FailureKind | null;
-  elapsed_ms: number;
-  output: string;
-  truncated: boolean;
-};
-type JobRunResult = {
-  job_id: string;
-  job_name?: string | null;
-  status: JobStatus;
-  failure_kind?: FailureKind | null;
-  elapsed_ms: number;
-  resolved_tools: ResolvedToolSummary[];
-  steps: StepRunResult[];
-};
-type WorkflowRunResult = {
-  schema_version: number;
-  workflow_name?: string | null;
-  workflow_path: string;
-  workflow_sha256: string;
-  revision: string;
-  passed: boolean;
-  failure_kind?: FailureKind | null;
-  elapsed_ms: number;
-  jobs: JobRunResult[];
-};
-type Run = {
-  name: string;
-  sha: string;
-  stage?:
-    | "source"
-    | "tests"
-    | "script"
-    | "workflow"
-    | "adapter"
-    | "setup"
-    | "unknown"
-    | "skipped"
-    | "cancelled"
-    | "interrupted";
-  passed: boolean;
-  log: string;
-  time: number;
-  platform: string;
-  workflow?: WorkflowRunResult;
-};
-type Status = {
-  config: { scope: string; level: number; trust: Trust; identity: string };
-  host: "Linux" | "Windows" | "macOS";
-  online: boolean;
-  queued: number;
-  windows: boolean;
-  board: {
-    session: string;
-    items: Record<string, Item>;
-    history: Run[];
-    excluded?: Record<string, string>;
-    last: number;
-    error: string;
-    approval_notice?: string;
-    next: number;
-    active: string;
-    running?: Item;
-  };
-};
 function stageSummary({ stage, passed, workflow }: Run) {
   const outcome = passed ? "passed" : "failed";
   switch (stage) {
@@ -165,6 +88,11 @@ function App() {
     [approval, confirm] = useState<{ repo: Repo; platform: string; session: string }>(),
     [notice, say] = useState("");
   const [needsCli, setNeedsCli] = useState(false);
+  const [approvalWorkflows, setApprovalWorkflows] = useState<WorkflowSummary[]>([]);
+  const [pickedWorkflow, setPickedWorkflow] = useState("");
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const [preflightBusy, setPreflightBusy] = useState(false);
+  const [preflightError, setPreflightError] = useState("");
   const loaded = useRef(false),
     login = useRef("");
   async function account() {
@@ -233,7 +161,11 @@ function App() {
       work("");
     }
   }
-  async function control(action: string, selection?: Selection) {
+  async function control(
+    action: string,
+    selection?: Selection,
+    workflowPath?: string | null,
+  ) {
     work(action);
     fail("");
     say("");
@@ -242,8 +174,14 @@ function App() {
     search("");
     try {
       await invoke("control", {
-        action, scope: scope.trim(), level, trust, selection,
+        action,
+        scope: scope.trim(),
+        level,
+        trust,
+        selection,
         identity: preview?.identity ?? "",
+        limits: null,
+        workflowPath: workflowPath ?? null,
       });
       await refresh();
       if (["linux", "windows", "workflow", "source"].includes(action))
@@ -257,6 +195,68 @@ function App() {
       work("");
     }
   }
+  useEffect(() => {
+    if (!approval || (approval.platform !== "linux" && approval.platform !== "workflow")) {
+      setApprovalWorkflows([]);
+      setPickedWorkflow("");
+      setPreflight(null);
+      setPreflightError("");
+      setPreflightBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setApprovalWorkflows([]);
+    setPickedWorkflow("");
+    setPreflight(null);
+    setPreflightError("");
+    invoke<WorkflowSummary[]>("workflow_list", {
+      sourceKind: "github",
+      path: approval.repo.name,
+      revision: approval.repo.sha,
+    })
+      .then((list) => {
+        if (!cancelled) setApprovalWorkflows(list);
+      })
+      .catch((e) => {
+        if (!cancelled) setPreflightError(String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [approval?.repo.id, approval?.repo.sha, approval?.platform]);
+  useEffect(() => {
+    if (!approval || !pickedWorkflow) {
+      setPreflight(null);
+      setPreflightBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setPreflightBusy(true);
+    setPreflightError("");
+    invoke<PreflightReport>("workflow_preflight", {
+      sourceKind: "github",
+      path: approval.repo.name,
+      revision: approval.repo.sha,
+      workflowPath: pickedWorkflow,
+      selectedJobs: null,
+      allowUnsandboxed: false,
+    })
+      .then((report) => {
+        if (!cancelled) setPreflight(report);
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setPreflight(null);
+          setPreflightError(String(e));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPreflightBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [approval?.repo.name, approval?.repo.sha, pickedWorkflow]);
   useEffect(() => {
     if (notice) {
       const id = setTimeout(() => say(""), 6000);
@@ -343,8 +343,20 @@ function App() {
               <small>Watching</small>
             </div>
             <div>
-              <b>{linux ? `${[1, 2, 4][level]} CPU · ${[1, 2, 4][level]} GiB` : host}</b>
-              <small>{linux ? "Linux limit" : onWindows && trust.mode !== "safe" ? "Workflow jobs" : "Source checks"}</small>
+              <b>
+                {linux || onWindows
+                  ? `${[1, 2, 4][level]} CPU · ${[2, 4, 8][level]} GiB`
+                  : host}
+              </b>
+              <small>
+                {linux
+                  ? "Linux limit"
+                  : onWindows
+                    ? trust.mode !== "safe"
+                      ? "Windows limit"
+                      : "Source checks"
+                    : "Source checks"}
+              </small>
             </div>
             <div>
               <b>{state.queued}</b>
@@ -379,9 +391,9 @@ function App() {
               : onWindows && trust.mode === "selected"
               ? `Windows jobs run here for ${Object.keys(trust.repositories).length} trusted ${Object.keys(trust.repositories).length === 1 ? "repository" : "repositories"}. All others get built-in checks.`
               : trust.mode === "owner"
-              ? "All eligible repositories can run scripts, including new ones."
+              ? "All eligible repositories can run Linux jobs in their GitHub workflows (or priism-actions.sh), including new ones."
               : trust.mode === "selected"
-                ? `Automatic scripts enabled for ${Object.keys(trust.repositories).length} selected repositories.`
+                ? `Automatic Linux workflow and script runs enabled for ${Object.keys(trust.repositories).length} selected ${Object.keys(trust.repositories).length === 1 ? "repository" : "repositories"}.`
                 : "All automatic jobs use built-in checks."}{" "}
             {active ? "Pause after the job finishes." : ""}
           </p>
@@ -412,13 +424,17 @@ function App() {
           </section>
           {linux || onWindows ? (
             <>
-              {linux && <section>
+              <section>
                 <div className="label">
                   <Cpu size={16} />
-                  Linux job limits
+                  {onWindows ? "Windows job limits" : "Linux job limits"}
                 </div>
                 <div className="segmented">
-                  {[1, 2, 4].map((n, i) => (
+                  {[
+                    [1, 2],
+                    [2, 4],
+                    [4, 8],
+                  ].map(([cpu, mem], i) => (
                     <button
                       key={i}
                       disabled={!!busy}
@@ -426,11 +442,11 @@ function App() {
                       className={level === i ? "pick" : ""}
                       onClick={() => select(i)}
                     >
-                      {n} CPU · {n} GiB
+                      {cpu} CPU · {mem} GiB
                     </button>
                   ))}
                 </div>
-              </section>}
+              </section>
               <section>
                 <fieldset className="trust">
                   <legend>Automatic checks</legend>
@@ -453,9 +469,9 @@ function App() {
                     onWindows ? (trust.mode === "safe"
                       ? "Check source files automatically. Run a project's own jobs only when you approve a commit."
                       : `${trust.mode === "owner" ? `Every eligible repository under ${scope.trim()}, including public and future ones, runs` : "The repositories you select run"} the Windows jobs in their GitHub workflows on each new commit. Everything else gets built-in checks.`) :
-                    trust.mode === "safe" ? "Check source files automatically. Run project scripts only when you approve a revision." :
-                    trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run priism-actions.sh, including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
-                    "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
+                    trust.mode === "safe" ? "Check source files automatically. Run Linux jobs in GitHub workflows or priism-actions.sh only when you approve a revision." :
+                    trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run Linux jobs in their GitHub workflows (or priism-actions.sh if present), including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
+                    "Only the repositories you select can run Linux jobs in their GitHub workflows (or priism-actions.sh if present) automatically. All others get built-in checks."}
                 </p>
                 {onWindows && trust.mode !== "safe" && (
                   <div className="help" role="note">
@@ -629,9 +645,76 @@ function App() {
                     ? "Runs the Windows jobs in this repository's GitHub workflows in a jail. They can use the internet, but not your files or other programs on this computer. Only approve a commit you trust."
                   : approval.platform === "source"
                     ? "Reads the archive and checks JSON files without running project scripts."
-                    : "Runs priism-actions.sh if present. Only approve a commit you trust."}
+                    : pickedWorkflow
+                      ? "Runs the Linux jobs in the selected GitHub workflow. Only approve a commit you trust."
+                      : "Runs priism-actions.sh if present, or the Linux jobs in this repository's GitHub workflows. Only approve a commit you trust."}
               </p>
               <p className="help">Unused approval expires in 15 minutes or when the worker restarts.</p>
+              {(approval.platform === "linux" || approval.platform === "workflow") &&
+                approvalWorkflows.length > 0 && (
+                  <div style={{ display: "grid", gap: "6px" }}>
+                    <label className="label" htmlFor="approval-workflow-picker">
+                      Workflow to run
+                    </label>
+                    <select
+                      id="approval-workflow-picker"
+                      value={pickedWorkflow}
+                      onChange={(e) => setPickedWorkflow(e.target.value)}
+                    >
+                      <option value="">Automatic (all matching push workflows)</option>
+                      {approvalWorkflows.map((wf) => (
+                        <option key={wf.path} value={wf.path}>
+                          {wf.name ? `${wf.name} (${wf.path})` : wf.path}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              {preflightBusy && (
+                <p className="help">Checking tools and shells for this workflow…</p>
+              )}
+              {preflightError && (
+                <div className="err" role="alert">
+                  {preflightError}
+                </div>
+              )}
+              {preflight && (
+                <div style={{ display: "grid", gap: "4px" }}>
+                  {preflight.ready ? (
+                    <small className="ok">
+                      Pre-flight ready · {preflight.host_runnable_jobs.length} job
+                      {preflight.host_runnable_jobs.length === 1 ? "" : "s"} can run on this computer.
+                    </small>
+                  ) : (
+                    <>
+                      {preflight.jail_unavailable_reason && (
+                        <div className="err" role="alert">
+                          Sandbox unavailable: {preflight.jail_unavailable_reason}
+                        </div>
+                      )}
+                      {preflight.host_runnable_jobs.length === 0 && (
+                        <div className="err" role="alert">
+                          No jobs in this workflow can run on {preflight.host_os} by themselves.
+                        </div>
+                      )}
+                      {preflight.tools
+                        .filter((t) => t.error)
+                        .map((t, idx) => (
+                          <div key={`${t.job_id}-${t.kind}-${idx}`} className="err" role="alert">
+                            Missing {t.kind} ({t.requested}) for job {t.job_id}: {t.error}
+                          </div>
+                        ))}
+                      {preflight.shells
+                        .filter((s) => !s.available)
+                        .map((s, idx) => (
+                          <div key={`${s.job_id}-${s.shell}-${idx}`} className="err" role="alert">
+                            Missing shell ({s.shell}) for job {s.job_id}: {s.error || "unavailable"}
+                          </div>
+                        ))}
+                    </>
+                  )}
+                </div>
+              )}
               <div className="btn-row">
                 <button
                   className="btn primary small"
@@ -641,6 +724,7 @@ function App() {
                     void control(
                       approval.platform,
                       { session: approval.session, repo: approval.repo, queued: 0 },
+                      pickedWorkflow || null,
                     );
                   }}
                 >
@@ -657,6 +741,7 @@ function App() {
           )}
         </section>
       )}
+      <LiveProgress progress={state?.progress ?? null} />
       <section>
         <div className="label">
           <Terminal size={16} />
@@ -739,6 +824,7 @@ function App() {
           </details>
         ))}
       </section>
+      <MigrationPanel />
       {isUser && <UsageReview scope={scope.trim()} />}
     </main>
   );

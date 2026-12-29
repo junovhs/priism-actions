@@ -272,6 +272,46 @@ pub fn default_step_runner() -> Box<dyn crate::workflow::exec::StepRunner> {
     }
 }
 
+#[cfg(not(any(target_os = "linux", windows)))]
+struct UnsupportedHostCheck;
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl crate::workflow::toolchain::HostEnvironmentCheck for UnsupportedHostCheck {
+    fn host_os(&self) -> crate::workflow::HostOs {
+        if cfg!(target_os = "macos") {
+            crate::workflow::HostOs::Macos
+        } else {
+            crate::workflow::HostOs::Unsupported
+        }
+    }
+
+    fn check_shell(&self, shell: &str, _jailed: bool) -> Result<(), String> {
+        Err(format!(
+            "Workflow execution is unavailable on this OS; cannot run shell '{shell}'."
+        ))
+    }
+
+    fn check_jail(&self) -> Option<String> {
+        Some("Workflow execution is unavailable on macOS; only built-in source checks are supported.".to_owned())
+    }
+}
+
+#[allow(dead_code)] // Wired by desktop_ipc workflow_preflight in Wave B.
+pub fn default_host_check() -> Box<dyn crate::workflow::toolchain::HostEnvironmentCheck> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(exec_linux::LinuxHostCheck)
+    }
+    #[cfg(windows)]
+    {
+        Box::new(exec_windows::WindowsHostCheck)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Box::new(UnsupportedHostCheck)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CacheMarker {
     tool: ToolKind,
