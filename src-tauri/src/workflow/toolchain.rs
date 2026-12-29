@@ -1,4 +1,4 @@
-//! OS-independent toolchain version parsing and host tool discovery for Python, Node, and Rust.
+//! OS-independent toolchain version parsing and host tool discovery for Python, Node, Rust, Go, uv, and CLI tools.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -11,6 +11,9 @@ pub enum ToolKind {
     Python,
     Node,
     Rust,
+    Go,
+    Uv,
+    CliTool,
 }
 
 impl ToolKind {
@@ -19,6 +22,9 @@ impl ToolKind {
             ToolKind::Python => "Python",
             ToolKind::Node => "Node",
             ToolKind::Rust => "Rust",
+            ToolKind::Go => "Go",
+            ToolKind::Uv => "uv",
+            ToolKind::CliTool => "CLI tool",
         }
     }
 
@@ -27,6 +33,9 @@ impl ToolKind {
             ToolKind::Python => "PRIISM_PYTHON_DIRS",
             ToolKind::Node => "PRIISM_NODE_DIRS",
             ToolKind::Rust => "PRIISM_RUST_DIRS",
+            ToolKind::Go => "PRIISM_GO_DIRS",
+            ToolKind::Uv => "PRIISM_UV_DIRS",
+            ToolKind::CliTool => "PRIISM_TOOL_DIRS",
         }
     }
 }
@@ -123,6 +132,9 @@ pub struct HostToolResolver {
     extra_python_dirs: Vec<PathBuf>,
     extra_node_dirs: Vec<PathBuf>,
     extra_rust_dirs: Vec<PathBuf>,
+    extra_go_dirs: Vec<PathBuf>,
+    extra_uv_dirs: Vec<PathBuf>,
+    extra_tool_dirs: Vec<PathBuf>,
 }
 
 impl HostToolResolver {
@@ -138,6 +150,9 @@ impl HostToolResolver {
             extra_python_dirs,
             extra_node_dirs,
             extra_rust_dirs: Vec::new(),
+            extra_go_dirs: Vec::new(),
+            extra_uv_dirs: Vec::new(),
+            extra_tool_dirs: Vec::new(),
         }
     }
 
@@ -145,6 +160,27 @@ impl HostToolResolver {
     #[cfg(test)]
     pub fn with_rust_dirs(mut self, extra_rust_dirs: Vec<PathBuf>) -> Self {
         self.extra_rust_dirs = extra_rust_dirs;
+        self
+    }
+
+    /// Attaches explicit Go toolchain directories (checked before env/host roots).
+    #[allow(dead_code)]
+    pub fn with_go_dirs(mut self, extra_go_dirs: Vec<PathBuf>) -> Self {
+        self.extra_go_dirs = extra_go_dirs;
+        self
+    }
+
+    /// Attaches explicit uv directories (checked before env/host roots).
+    #[allow(dead_code)]
+    pub fn with_uv_dirs(mut self, extra_uv_dirs: Vec<PathBuf>) -> Self {
+        self.extra_uv_dirs = extra_uv_dirs;
+        self
+    }
+
+    /// Attaches explicit CLI tool directories (checked before env/host roots).
+    #[allow(dead_code)]
+    pub fn with_tool_dirs(mut self, extra_tool_dirs: Vec<PathBuf>) -> Self {
+        self.extra_tool_dirs = extra_tool_dirs;
         self
     }
 
@@ -156,9 +192,12 @@ impl HostToolResolver {
             ToolKind::Python => dirs.extend(self.extra_python_dirs.iter().cloned()),
             ToolKind::Node => dirs.extend(self.extra_node_dirs.iter().cloned()),
             ToolKind::Rust => dirs.extend(self.extra_rust_dirs.iter().cloned()),
+            ToolKind::Go => dirs.extend(self.extra_go_dirs.iter().cloned()),
+            ToolKind::Uv => dirs.extend(self.extra_uv_dirs.iter().cloned()),
+            ToolKind::CliTool => dirs.extend(self.extra_tool_dirs.iter().cloned()),
         }
 
-        // 2. PRIISM_PYTHON_DIRS / PRIISM_NODE_DIRS / PRIISM_RUST_DIRS env overrides
+        // 2. PRIISM_*_DIRS env overrides
         if let Some(val) = std::env::var_os(kind.env_override_var()) {
             for entry in std::env::split_paths(&val) {
                 if !entry.as_os_str().is_empty() {
@@ -189,18 +228,44 @@ impl HostToolResolver {
                     push_child_dirs(&mut dirs, &home.join(".rustup/toolchains"));
                     dirs.push(home.join(".cargo/bin"));
                 }
+                ToolKind::Go => {
+                    push_child_dirs(&mut dirs, &home.join("sdk"));
+                    push_child_dirs(&mut dirs, &home.join(".goenv/versions"));
+                    dirs.push(home.join(".g/go"));
+                }
+                ToolKind::Uv => {
+                    dirs.push(home.join(".local/bin"));
+                    dirs.push(home.join(".cargo/bin"));
+                }
+                ToolKind::CliTool => {
+                    dirs.push(home.join(".cargo/bin"));
+                    dirs.push(home.join(".local/bin"));
+                }
             }
         }
 
         #[cfg(windows)]
         {
+            if let Some(program_files) = std::env::var_os("ProgramFiles") {
+                if kind == ToolKind::Go {
+                    dirs.push(PathBuf::from(program_files).join("Go"));
+                }
+            }
+            if kind == ToolKind::Go {
+                dirs.push(PathBuf::from(r"C:\Go"));
+            }
             if let Some(local) = dirs::data_local_dir() {
                 match kind {
                     ToolKind::Python => push_child_dirs(&mut dirs, &local.join("Programs/Python")),
                     ToolKind::Node => {
                         push_child_dirs(&mut dirs, &local.join("Volta/tools/image/node"))
                     }
-                    ToolKind::Rust => {}
+                    ToolKind::Go => dirs.push(local.join("Programs/Go")),
+                    ToolKind::Uv => {
+                        dirs.push(local.join("uv/bin"));
+                        dirs.push(local.join("Programs/uv"));
+                    }
+                    ToolKind::Rust | ToolKind::CliTool => {}
                 }
             }
             if let Some(roaming) = dirs::config_dir() {
@@ -214,7 +279,7 @@ impl HostToolResolver {
                             "installation",
                         );
                     }
-                    ToolKind::Rust => {}
+                    ToolKind::Rust | ToolKind::Go | ToolKind::Uv | ToolKind::CliTool => {}
                 }
             }
         }
@@ -233,8 +298,22 @@ impl HostToolResolver {
         dirs.retain(|dir| !dir.components().any(|c| c.as_os_str() == "WindowsApps"));
 
         // 5. System prefixes
-        dirs.push(PathBuf::from("/usr/local"));
-        dirs.push(PathBuf::from("/usr"));
+        match kind {
+            ToolKind::Go => {
+                dirs.push(PathBuf::from("/usr/local/go"));
+                dirs.push(PathBuf::from("/usr/lib/go"));
+                dirs.push(PathBuf::from("/usr/local"));
+                dirs.push(PathBuf::from("/usr"));
+            }
+            ToolKind::CliTool => {
+                dirs.push(PathBuf::from("/usr/local/bin"));
+                dirs.push(PathBuf::from("/usr/bin"));
+            }
+            ToolKind::Python | ToolKind::Node | ToolKind::Rust | ToolKind::Uv => {
+                dirs.push(PathBuf::from("/usr/local"));
+                dirs.push(PathBuf::from("/usr"));
+            }
+        }
 
         dirs
     }
@@ -243,11 +322,23 @@ impl HostToolResolver {
 impl ToolResolver for HostToolResolver {
     fn resolve(&self, kind: ToolKind, requested: &str) -> Result<ResolvedTool, String> {
         let candidates = self.candidate_dirs(kind);
-        if kind == ToolKind::Rust {
-            return resolve_rust_from_dirs(requested, &candidates);
+        match kind {
+            ToolKind::Rust => resolve_rust_from_dirs(requested, &candidates),
+            ToolKind::Go => {
+                let selector =
+                    parse_range_selector(requested, true, &["any", "stable", "oldstable"])?;
+                resolve_range_from_dirs(ToolKind::Go, requested, &selector, &candidates)
+            }
+            ToolKind::Uv => {
+                let selector = parse_range_selector(requested, false, &["latest", "any"])?;
+                resolve_range_from_dirs(ToolKind::Uv, requested, &selector, &candidates)
+            }
+            ToolKind::CliTool => resolve_cli_tool_from_dirs(requested, &candidates),
+            ToolKind::Python | ToolKind::Node => {
+                let spec = VersionSpec::parse(requested)?;
+                resolve_from_dirs(kind, &spec, &candidates)
+            }
         }
-        let spec = VersionSpec::parse(requested)?;
-        resolve_from_dirs(kind, &spec, &candidates)
     }
 }
 
@@ -280,6 +371,381 @@ fn candidate_executable_names(kind: ToolKind) -> &'static [&'static str] {
         ToolKind::Python => &["python3", "python", "python.exe"],
         ToolKind::Node => &["node", "node.exe"],
         ToolKind::Rust => &["rustc", "rustc.exe"],
+        ToolKind::Go => &["go", "go.exe"],
+        ToolKind::Uv => &["uv", "uv.exe"],
+        ToolKind::CliTool => &[],
+    }
+}
+
+/// Parses a Go version from `go.mod`, `go.work`, or `.go-version` file contents.
+///
+/// Prefers a `toolchain goX.Y.Z` directive over a `go X.Y[.Z]` directive when both are present.
+#[allow(dead_code)] // Called by Wave 2 Linux/Windows Go runners.
+pub fn parse_go_version_file(content: &str) -> Result<String, String> {
+    let mut toolchain_ver: Option<String> = None;
+    let mut go_ver: Option<String> = None;
+    let mut first_bare_token: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let without_comment = raw_line.split("//").next().unwrap_or("").trim();
+        if without_comment.is_empty() {
+            continue;
+        }
+        let mut parts = without_comment.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first == "toolchain" {
+            if let Some(tok) = parts.next() {
+                if parts.next().is_none() {
+                    let normalized = strip_go_prefix(tok);
+                    if !normalized.is_empty() {
+                        toolchain_ver = Some(normalized.to_owned());
+                    }
+                }
+            }
+        } else if first == "go" {
+            if let Some(tok) = parts.next() {
+                if parts.next().is_none() {
+                    let normalized = strip_go_prefix(tok);
+                    if !normalized.is_empty() {
+                        go_ver = Some(normalized.to_owned());
+                    }
+                }
+            }
+        } else if first_bare_token.is_none() && parts.next().is_none() {
+            first_bare_token = Some(strip_go_prefix(first).to_owned());
+        }
+    }
+
+    if let Some(ver) = toolchain_ver {
+        return Ok(ver);
+    }
+    if let Some(ver) = go_ver {
+        return Ok(ver);
+    }
+    if let Some(tok) = first_bare_token {
+        if parse_range_selector(&tok, true, &["any", "stable", "oldstable"]).is_ok() {
+            return Ok(tok);
+        }
+        return Err(format!("Invalid Go version '{tok}' in version file."));
+    }
+    Err("No Go version found in version file.".to_owned())
+}
+
+fn strip_go_prefix(raw: &str) -> &str {
+    if raw.len() >= 2 && raw[..2].eq_ignore_ascii_case("go") {
+        let rest = &raw[2..];
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return rest;
+        }
+    }
+    raw
+}
+
+/// Maps short `taiki-e/install-action` tool aliases to their canonical executable names.
+#[allow(dead_code)] // Called by Wave 2 Linux/Windows install-action runners.
+pub fn canonical_install_action_tool(name: &str) -> &str {
+    match name {
+        "nextest" => "cargo-nextest",
+        "hack" => "cargo-hack",
+        "llvm-cov" => "cargo-llvm-cov",
+        "deny" => "cargo-deny",
+        "audit" => "cargo-audit",
+        "hakari" => "cargo-hakari",
+        "machete" => "cargo-machete",
+        "semver-checks" => "cargo-semver-checks",
+        "binstall" => "cargo-binstall",
+        "tarpaulin" => "cargo-tarpaulin",
+        other => other,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RangeSelector {
+    Any,
+    Exact(VersionSpec),
+    Caret { min: (u32, u32, u32) },
+    Gte { min: (u32, u32, u32) },
+}
+
+impl RangeSelector {
+    fn matches(&self, version: (u32, u32, u32)) -> bool {
+        match self {
+            RangeSelector::Any => true,
+            RangeSelector::Exact(spec) => spec.matches(version),
+            RangeSelector::Caret { min } => version.0 == min.0 && version >= *min,
+            RangeSelector::Gte { min } => version >= *min,
+        }
+    }
+}
+
+fn parse_range_selector(
+    raw: &str,
+    allow_go_prefix: bool,
+    any_keywords: &[&str],
+) -> Result<RangeSelector, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(RangeSelector::Any);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if any_keywords.contains(&lower.as_str()) {
+        return Ok(RangeSelector::Any);
+    }
+
+    fn strip_selector_prefix(s: &str, allow_go_prefix: bool) -> &str {
+        let s = s.trim();
+        let s = if allow_go_prefix {
+            strip_go_prefix(s)
+        } else {
+            s
+        };
+        s.strip_prefix('v')
+            .or_else(|| s.strip_prefix('V'))
+            .unwrap_or(s)
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('^') {
+        let spec = VersionSpec::parse(strip_selector_prefix(rest, allow_go_prefix))?;
+        return Ok(RangeSelector::Caret {
+            min: (spec.major, spec.minor.unwrap_or(0), spec.patch.unwrap_or(0)),
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix(">=") {
+        let spec = VersionSpec::parse(strip_selector_prefix(rest, allow_go_prefix))?;
+        return Ok(RangeSelector::Gte {
+            min: (spec.major, spec.minor.unwrap_or(0), spec.patch.unwrap_or(0)),
+        });
+    }
+
+    let core = strip_selector_prefix(trimmed, allow_go_prefix);
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(format!(
+            "Invalid version specification '{raw}' (expected major, major.minor, or major.minor.patch)."
+        ));
+    }
+
+    let is_wild = |s: &str| s.eq_ignore_ascii_case("x") || s == "*";
+    let parse_num = |s: &str| -> Result<u32, String> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("Invalid numeric segment '{s}' in version '{raw}'."));
+        }
+        s.parse::<u32>()
+            .map_err(|e| format!("Invalid numeric segment '{s}' in version '{raw}': {e}"))
+    };
+
+    if is_wild(parts[0]) {
+        return Ok(RangeSelector::Any);
+    }
+    let major = parse_num(parts[0])?;
+    let minor = match parts.get(1) {
+        None => None,
+        Some(s) if is_wild(s) => None,
+        Some(s) => Some(parse_num(s)?),
+    };
+    let patch = match (minor, parts.get(2)) {
+        (None, _) => None,
+        (_, None) => None,
+        (_, Some(s)) if is_wild(s) => None,
+        (_, Some(s)) => Some(parse_num(s)?),
+    };
+
+    Ok(RangeSelector::Exact(VersionSpec {
+        raw: trimmed.to_owned(),
+        major,
+        minor,
+        patch,
+    }))
+}
+
+fn resolve_range_from_dirs(
+    kind: ToolKind,
+    requested: &str,
+    selector: &RangeSelector,
+    dirs: &[PathBuf],
+) -> Result<ResolvedTool, String> {
+    let trimmed = requested.trim();
+    let mut seen_exes = BTreeSet::new();
+    let mut available = BTreeSet::new();
+    let mut best: Option<((u32, u32, u32), ResolvedTool)> = None;
+
+    for dir in dirs {
+        for exe_name in candidate_executable_names(kind) {
+            let direct = dir.join(exe_name);
+            let in_bin = dir.join("bin").join(exe_name);
+            for path in [in_bin, direct] {
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(canonical) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !seen_exes.insert(canonical.clone()) {
+                    continue;
+                }
+                let Some(version) = probe_tool_version(kind, &canonical) else {
+                    continue;
+                };
+                let ver_str = format!("{}.{}.{}", version.0, version.1, version.2);
+                available.insert(ver_str.clone());
+
+                if !selector.matches(version) {
+                    continue;
+                }
+
+                let (root_dir, executable_rel) = split_root_and_exe(&canonical);
+                let package_manager_rel = find_package_manager_rel(kind, &root_dir);
+                let is_system_usr = root_dir == Path::new("/usr");
+                let candidate = ResolvedTool {
+                    kind,
+                    requested: trimmed.to_owned(),
+                    resolved_version: ver_str,
+                    root_dir,
+                    executable_rel,
+                    package_manager_rel,
+                    is_system_usr,
+                };
+
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_ver, _)| version > *best_ver)
+                {
+                    best = Some((version, candidate));
+                }
+            }
+        }
+    }
+
+    if let Some((_, tool)) = best {
+        return Ok(tool);
+    }
+
+    if available.is_empty() {
+        Err(format!(
+            "{} '{}' was not found (no usable {} installations detected).",
+            kind.display_name(),
+            trimmed,
+            kind.display_name()
+        ))
+    } else {
+        let list: Vec<String> = available.into_iter().collect();
+        Err(format!(
+            "{} '{}' was not found (available versions: {}).",
+            kind.display_name(),
+            trimmed,
+            list.join(", ")
+        ))
+    }
+}
+
+fn resolve_cli_tool_from_dirs(requested: &str, dirs: &[PathBuf]) -> Result<ResolvedTool, String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err("CLI tool specification must not be empty.".to_owned());
+    }
+
+    let (raw_name, raw_version) = match trimmed.split_once('@') {
+        Some((name, ver)) => (name.trim(), Some(ver.trim())),
+        None => (trimmed, None),
+    };
+    if raw_name.is_empty() {
+        return Err(format!("Invalid CLI tool specification '{trimmed}'."));
+    }
+
+    let canonical_name = canonical_install_action_tool(raw_name);
+    let selector = match raw_version {
+        None | Some("") => None,
+        Some(v) if v.eq_ignore_ascii_case("latest") => None,
+        Some(v) => Some(parse_range_selector(v, false, &["latest", "any"])?),
+    };
+
+    let exe_names = [canonical_name.to_owned(), format!("{canonical_name}.exe")];
+    let mut seen_exes = BTreeSet::new();
+    let mut available = BTreeSet::new();
+    let mut best: Option<((u32, u32, u32), ResolvedTool)> = None;
+
+    for dir in dirs {
+        for exe_name in &exe_names {
+            let direct = dir.join(exe_name);
+            let in_bin = dir.join("bin").join(exe_name);
+            for path in [in_bin, direct] {
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(canonical) = std::fs::canonicalize(&path) else {
+                    continue;
+                };
+                if is_rustup_proxy(&canonical) {
+                    continue;
+                }
+                if !seen_exes.insert(canonical.clone()) {
+                    continue;
+                }
+
+                let (root_dir, executable_rel) = split_root_and_exe(&canonical);
+                let is_system_usr = root_dir == Path::new("/usr");
+
+                let Some(ref sel) = selector else {
+                    let resolved_version = probe_cli_tool_version(&canonical)
+                        .map(|v| format!("{}.{}.{}", v.0, v.1, v.2))
+                        .unwrap_or_else(|| "installed".to_owned());
+                    return Ok(ResolvedTool {
+                        kind: ToolKind::CliTool,
+                        requested: trimmed.to_owned(),
+                        resolved_version,
+                        root_dir,
+                        executable_rel,
+                        package_manager_rel: None,
+                        is_system_usr,
+                    });
+                };
+
+                let Some(version) = probe_cli_tool_version(&canonical) else {
+                    continue;
+                };
+                let ver_str = format!("{}.{}.{}", version.0, version.1, version.2);
+                available.insert(ver_str.clone());
+
+                if !sel.matches(version) {
+                    continue;
+                }
+
+                let candidate = ResolvedTool {
+                    kind: ToolKind::CliTool,
+                    requested: trimmed.to_owned(),
+                    resolved_version: ver_str,
+                    root_dir,
+                    executable_rel,
+                    package_manager_rel: None,
+                    is_system_usr,
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_ver, _)| version > *best_ver)
+                {
+                    best = Some((version, candidate));
+                }
+            }
+        }
+    }
+
+    if let Some((_, tool)) = best {
+        return Ok(tool);
+    }
+
+    if available.is_empty() {
+        Err(format!(
+            "CLI tool '{trimmed}' (executable '{canonical_name}') was not found."
+        ))
+    } else {
+        let list: Vec<String> = available.into_iter().collect();
+        Err(format!(
+            "CLI tool '{trimmed}' (executable '{canonical_name}') did not match requested version (available versions: {}).",
+            list.join(", ")
+        ))
     }
 }
 
@@ -514,6 +980,7 @@ fn find_package_manager_rel(kind: ToolKind, root_dir: &Path) -> Option<PathBuf> 
             "node_modules/npm/bin/npm-cli.js",
         ],
         ToolKind::Rust => &["bin/cargo", "bin/cargo.exe", "cargo", "cargo.exe"],
+        ToolKind::Go | ToolKind::Uv | ToolKind::CliTool => &[],
     };
     candidates
         .iter()
@@ -522,8 +989,12 @@ fn find_package_manager_rel(kind: ToolKind, root_dir: &Path) -> Option<PathBuf> 
 }
 
 fn probe_tool_version(kind: ToolKind, exe: &Path) -> Option<(u32, u32, u32)> {
+    let arg = match kind {
+        ToolKind::Go => "version",
+        _ => "--version",
+    };
     let output = Command::new(exe)
-        .arg("--version")
+        .arg(arg)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -542,18 +1013,70 @@ fn probe_tool_version(kind: ToolKind, exe: &Path) -> Option<(u32, u32, u32)> {
     parse_version_output(kind, text)
 }
 
+fn probe_cli_tool_version(exe: &Path) -> Option<(u32, u32, u32)> {
+    probe_tool_version(ToolKind::CliTool, exe)
+}
+
 fn parse_version_output(kind: ToolKind, text: &str) -> Option<(u32, u32, u32)> {
     let trimmed = text.trim();
+    if kind == ToolKind::CliTool {
+        return extract_first_semver(trimmed);
+    }
     let version_token = match kind {
         ToolKind::Python => trimmed.strip_prefix("Python")?.trim(),
         ToolKind::Node => trimmed.strip_prefix('v').unwrap_or(trimmed).trim(),
         ToolKind::Rust => trimmed.strip_prefix("rustc")?.trim(),
+        ToolKind::Go => {
+            let after_prefix = trimmed.strip_prefix("go version")?.trim();
+            let after_go = after_prefix
+                .strip_prefix("go")
+                .or_else(|| after_prefix.strip_prefix("GO"))?;
+            after_go.trim()
+        }
+        ToolKind::Uv => trimmed.strip_prefix("uv")?.trim(),
+        ToolKind::CliTool => unreachable!(),
     };
     let core = version_token.split_whitespace().next()?;
+    parse_semver_prefix(core)
+}
+
+fn extract_first_semver(text: &str) -> Option<(u32, u32, u32)> {
+    for token in text.split_whitespace() {
+        let cleaned = token
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"'))
+            .strip_prefix('v')
+            .or_else(|| {
+                token
+                    .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"'))
+                    .strip_prefix('V')
+            })
+            .unwrap_or_else(|| {
+                token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"'))
+            });
+        if let Some(ver) = parse_semver_prefix(cleaned) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+fn parse_semver_prefix(core: &str) -> Option<(u32, u32, u32)> {
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch_raw = parts.next().unwrap_or("0");
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor = minor_digits.parse::<u32>().ok()?;
+    let patch_raw = if minor_digits.len() < minor_raw.len() {
+        "0"
+    } else {
+        parts.next().unwrap_or("0")
+    };
     let patch_digits: String = patch_raw
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -736,5 +1259,261 @@ mod tests {
         let resolver = HostToolResolver::new().with_rust_dirs(vec![v190]);
         let via_resolver = resolver.resolve(ToolKind::Rust, "1.90.0").unwrap();
         assert_eq!(via_resolver.resolved_version, "1.90.0");
+    }
+
+    #[test]
+    fn parses_go_version_files() {
+        assert_eq!(
+            parse_go_version_file("module example.com/app\n\ngo 1.22\n").unwrap(),
+            "1.22"
+        );
+        assert_eq!(
+            parse_go_version_file("module example.com/app\n\ngo 1.22.1\n\ntoolchain go1.22.5\n")
+                .unwrap(),
+            "1.22.5"
+        );
+        assert_eq!(
+            parse_go_version_file(
+                "// workspace\ngo 1.23.0 // inline comment\n\nuse (\n    ./a\n)\n"
+            )
+            .unwrap(),
+            "1.23.0"
+        );
+        assert_eq!(parse_go_version_file("1.22.7\n").unwrap(), "1.22.7");
+        assert_eq!(parse_go_version_file("go1.22.7\n").unwrap(), "1.22.7");
+        assert!(parse_go_version_file("").is_err());
+        assert!(parse_go_version_file("// only comments\n").is_err());
+        assert!(parse_go_version_file("not-a-version\n").is_err());
+    }
+
+    #[test]
+    fn parses_go_and_uv_and_cli_version_outputs() {
+        assert_eq!(
+            parse_version_output(ToolKind::Go, "go version go1.22.5 linux/amd64\n"),
+            Some((1, 22, 5))
+        );
+        assert_eq!(
+            parse_version_output(ToolKind::Go, "go version go1.23 windows/amd64\n"),
+            Some((1, 23, 0))
+        );
+        assert_eq!(
+            parse_version_output(ToolKind::Go, "go version go1.24rc1 darwin/arm64\n"),
+            Some((1, 24, 0))
+        );
+        assert_eq!(parse_version_output(ToolKind::Go, "1.22.5\n"), None);
+
+        assert_eq!(
+            parse_version_output(ToolKind::Uv, "uv 0.5.14 (abcdef123 2025-01-01)\n"),
+            Some((0, 5, 14))
+        );
+        assert_eq!(
+            parse_version_output(ToolKind::Uv, "uv 0.4.30\n"),
+            Some((0, 4, 30))
+        );
+        assert_eq!(parse_version_output(ToolKind::Uv, "nope"), None);
+
+        assert_eq!(
+            parse_version_output(ToolKind::CliTool, "cargo-nextest 0.9.85 (abc 2024-12-01)"),
+            Some((0, 9, 85))
+        );
+        assert_eq!(
+            parse_version_output(ToolKind::CliTool, "libprotoc 28.3"),
+            Some((28, 3, 0))
+        );
+        assert_eq!(
+            parse_version_output(ToolKind::CliTool, "tool v2.1.0-beta.1"),
+            Some((2, 1, 0))
+        );
+        assert_eq!(parse_version_output(ToolKind::CliTool, "no version here"), None);
+    }
+
+    #[test]
+    fn canonical_install_action_aliases() {
+        assert_eq!(canonical_install_action_tool("nextest"), "cargo-nextest");
+        assert_eq!(canonical_install_action_tool("hack"), "cargo-hack");
+        assert_eq!(canonical_install_action_tool("llvm-cov"), "cargo-llvm-cov");
+        assert_eq!(canonical_install_action_tool("deny"), "cargo-deny");
+        assert_eq!(canonical_install_action_tool("audit"), "cargo-audit");
+        assert_eq!(canonical_install_action_tool("hakari"), "cargo-hakari");
+        assert_eq!(canonical_install_action_tool("machete"), "cargo-machete");
+        assert_eq!(
+            canonical_install_action_tool("semver-checks"),
+            "cargo-semver-checks"
+        );
+        assert_eq!(canonical_install_action_tool("binstall"), "cargo-binstall");
+        assert_eq!(
+            canonical_install_action_tool("tarpaulin"),
+            "cargo-tarpaulin"
+        );
+        assert_eq!(canonical_install_action_tool("just"), "just");
+        assert_eq!(canonical_install_action_tool("cargo-nextest"), "cargo-nextest");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolves_go_versions_using_go_version_subcommand() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let make_fake_go = |root: &Path, output: &str| {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let exe = bin.join("go");
+            // Explicitly require `go version` (reject `--version`).
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" != \"version\" ]; then exit 2; fi\necho '{output}'\n"
+            );
+            fs::write(&exe, script).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let g121 = dir.path().join("go-1.21.13");
+        let g122_old = dir.path().join("go-1.22.1");
+        let g122_new = dir.path().join("go-1.22.5");
+        let g123 = dir.path().join("go-1.23.2");
+        make_fake_go(&g121, "go version go1.21.13 linux/amd64");
+        make_fake_go(&g122_old, "go version go1.22.1 linux/amd64");
+        make_fake_go(&g122_new, "go version go1.22.5 linux/amd64");
+        make_fake_go(&g123, "go version go1.23.2 linux/amd64");
+
+        let dirs = vec![g121, g122_old, g122_new, g123];
+        let resolve_go = |req: &str| {
+            let sel = parse_range_selector(req, true, &["any", "stable", "oldstable"]).unwrap();
+            resolve_range_from_dirs(ToolKind::Go, req, &sel, &dirs)
+        };
+
+        assert_eq!(resolve_go("").unwrap().resolved_version, "1.23.2");
+        assert_eq!(resolve_go("stable").unwrap().resolved_version, "1.23.2");
+        assert_eq!(resolve_go("1.22").unwrap().resolved_version, "1.22.5");
+        assert_eq!(resolve_go("1.22.x").unwrap().resolved_version, "1.22.5");
+        assert_eq!(resolve_go("go1.22").unwrap().resolved_version, "1.22.5");
+        assert_eq!(resolve_go("^1.22").unwrap().resolved_version, "1.23.2");
+        assert_eq!(resolve_go(">=1.22.0").unwrap().resolved_version, "1.23.2");
+        assert_eq!(resolve_go("1.22.1").unwrap().resolved_version, "1.22.1");
+
+        let err = resolve_go("1.24").unwrap_err();
+        assert!(err.contains("1.22.5"));
+        assert!(err.contains("1.23.2"));
+
+        // Verify programmatic override helper routes extra_go_dirs into HostToolResolver.
+        let resolver = HostToolResolver::new().with_go_dirs(dirs);
+        assert_eq!(
+            resolver
+                .resolve(ToolKind::Go, "1.22.1")
+                .unwrap()
+                .resolved_version,
+            "1.22.1"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolves_uv_versions_and_selectors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let make_fake_uv = |root: &Path, output: &str| {
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let exe = bin.join("uv");
+            fs::write(&exe, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let u04 = dir.path().join("uv-0.4.30");
+        let u05_old = dir.path().join("uv-0.5.1");
+        let u05_new = dir.path().join("uv-0.5.14");
+        make_fake_uv(&u04, "uv 0.4.30");
+        make_fake_uv(&u05_old, "uv 0.5.1 (111 2024-11-01)");
+        make_fake_uv(&u05_new, "uv 0.5.14 (222 2025-01-01)");
+
+        let dirs = vec![u04, u05_old, u05_new];
+        let resolve_uv = |req: &str| {
+            let sel = parse_range_selector(req, false, &["latest", "any"]).unwrap();
+            resolve_range_from_dirs(ToolKind::Uv, req, &sel, &dirs)
+        };
+
+        assert_eq!(resolve_uv("").unwrap().resolved_version, "0.5.14");
+        assert_eq!(resolve_uv("latest").unwrap().resolved_version, "0.5.14");
+        assert_eq!(resolve_uv("0.5").unwrap().resolved_version, "0.5.14");
+        assert_eq!(resolve_uv("0.5.x").unwrap().resolved_version, "0.5.14");
+        assert_eq!(resolve_uv("^0.5").unwrap().resolved_version, "0.5.14");
+        assert_eq!(resolve_uv(">=0.5.0").unwrap().resolved_version, "0.5.14");
+        assert_eq!(resolve_uv("0.4.30").unwrap().resolved_version, "0.4.30");
+
+        let err = resolve_uv("0.9").unwrap_err();
+        assert!(err.contains("0.5.14"));
+        assert!(err.contains("0.4.30"));
+
+        // Verify programmatic override helper routes extra_uv_dirs into HostToolResolver.
+        let resolver = HostToolResolver::new().with_uv_dirs(dirs);
+        assert_eq!(
+            resolver
+                .resolve(ToolKind::Uv, "0.4.30")
+                .unwrap()
+                .resolved_version,
+            "0.4.30"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolves_cli_tools_with_aliases_optional_version_and_skips_rustup_proxy() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempdir().unwrap();
+        let proxy_dir = dir.path().join("proxy");
+        let tools_dir = dir.path().join("tools");
+        let bin_dir = tools_dir.join("bin");
+        fs::create_dir_all(&proxy_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        // A symlink to rustup must be skipped.
+        let rustup = proxy_dir.join("rustup");
+        fs::write(&rustup, "#!/bin/sh\necho 'rustup 1.28.0'\n").unwrap();
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&rustup, proxy_dir.join("cargo-nextest")).unwrap();
+
+        // Real cargo-nextest binary.
+        let nextest = bin_dir.join("cargo-nextest");
+        fs::write(
+            &nextest,
+            "#!/bin/sh\necho 'cargo-nextest 0.9.85 (abc 2024-12-01)'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&nextest, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Tool that fails --version still resolves when no version is requested.
+        let silent = bin_dir.join("silent-tool");
+        fs::write(&silent, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&silent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolver = HostToolResolver::new().with_tool_dirs(vec![proxy_dir, tools_dir.clone()]);
+
+        let via_alias = resolver.resolve(ToolKind::CliTool, "nextest").unwrap();
+        assert_eq!(via_alias.resolved_version, "0.9.85");
+        assert_eq!(via_alias.root_dir, fs::canonicalize(&tools_dir).unwrap());
+        assert_eq!(via_alias.executable_rel, PathBuf::from("bin/cargo-nextest"));
+
+        let with_ver = resolver
+            .resolve(ToolKind::CliTool, "nextest@0.9")
+            .unwrap();
+        assert_eq!(with_ver.resolved_version, "0.9.85");
+
+        let with_latest = resolver
+            .resolve(ToolKind::CliTool, "cargo-nextest@latest")
+            .unwrap();
+        assert_eq!(with_latest.resolved_version, "0.9.85");
+
+        let mismatch = resolver
+            .resolve(ToolKind::CliTool, "nextest@1.0")
+            .unwrap_err();
+        assert!(mismatch.contains("0.9.85"));
+
+        let silent_res = resolver.resolve(ToolKind::CliTool, "silent-tool").unwrap();
+        assert_eq!(silent_res.resolved_version, "installed");
+        assert!(resolver
+            .resolve(ToolKind::CliTool, "silent-tool@1.0")
+            .is_err());
     }
 }

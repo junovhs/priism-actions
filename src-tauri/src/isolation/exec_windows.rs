@@ -23,14 +23,19 @@ use crate::workflow::exec::{
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
 use crate::workflow::step_files::{StepFiles, StepUpdates, FILES};
-use crate::workflow::toolchain::{HostToolResolver, ResolvedTool, ToolKind, ToolResolver};
-use crate::workflow::{HostOs, JobPlan, RunSpec, StepKind, StepPlan, ToolSetupSpec, WorkflowPlan};
+use crate::workflow::toolchain::{
+    canonical_install_action_tool, parse_go_version_file, HostToolResolver, ResolvedTool, ToolKind,
+    ToolResolver,
+};
+use crate::workflow::{
+    HostOs, InstallActionSpec, JobPlan, RunSpec, StepKind, StepPlan, ToolSetupSpec, WorkflowPlan,
+};
 use std::fs;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -95,6 +100,18 @@ const RESERVED_ENV: &[&str] = &[
     "SystemRoot",
     "ComSpec",
     "VIRTUAL_ENV",
+    "GOROOT",
+    "GOPATH",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GOTOOLCHAIN",
+    "GOTELEMETRY",
+    "GOPROXY",
+    "UV_CACHE_DIR",
+    "UV_NO_CONFIG",
+    "UV_PYTHON_INSTALL_DIR",
+    "UV_OFFLINE",
+    "UV_PYTHON_DOWNLOADS",
 ];
 
 pub struct WindowsStepRunner;
@@ -120,33 +137,124 @@ impl StepRunner for WindowsStepRunner {
             return Err("The browser profile is only available for Linux jobs.".to_owned());
         }
 
+        let temp_root = plain_path(
+            fs::canonicalize(jobs_root(jailed)?)
+                .map_err(|e| format!("Failed to open the temporary folder: {e}"))?,
+        );
+        let job_tmp = tempfile::Builder::new()
+            .prefix("priism-job-")
+            .tempdir_in(temp_root)
+            .map_err(|e| format!("Failed to create the job folder: {e}"))?;
+        let box_dir = job_tmp.path().join("box");
+        ensure_private_dir(&box_dir)?;
+        for dir in [
+            "work",
+            "temp",
+            "venv",
+            "home/AppData/Roaming",
+            "home/AppData/Local",
+        ] {
+            let path = dir.split('/').fold(box_dir.clone(), |p, part| p.join(part));
+            ensure_private_dir(&path)?;
+        }
+        ensure_private_dir(&job_tmp.path().join("scripts"))?;
+        let work_dir = box_dir.join("work");
+        // Materialize before tool resolution so `go-version-file` can be read from the pinned commit.
+        materialize_snapshot(req, &work_dir)?;
+
         // Find every tool and shell first, so a missing one stops the job
         // before any of it runs and all of them are listed together.
         let resolver = HostToolResolver::new();
         let mut missing = Vec::new();
         let mut tools: Vec<ResolvedTool> = Vec::new();
+        let mut cli_tools: Vec<ResolvedTool> = Vec::new();
         for setup in &job.tool_setups {
-            let (kind, version) = match setup {
-                ToolSetupSpec::Python(s) => (ToolKind::Python, &s.python_version),
-                ToolSetupSpec::Node(s) => (ToolKind::Node, &s.node_version),
-                ToolSetupSpec::Rust(s) => (ToolKind::Rust, &s.toolchain),
-            };
-            if tools.iter().any(|t| t.kind == kind) {
-                continue;
-            }
-            match resolver.resolve(kind, version) {
-                Ok(tool) => tools.push(tool),
-                Err(err) => missing.push(err),
+            match setup {
+                ToolSetupSpec::Python(s) => {
+                    if tools.iter().any(|t| t.kind == ToolKind::Python) {
+                        continue;
+                    }
+                    match resolver.resolve(ToolKind::Python, &s.python_version) {
+                        Ok(tool) => tools.push(tool),
+                        Err(err) => missing.push(err),
+                    }
+                }
+                ToolSetupSpec::Node(s) => {
+                    if tools.iter().any(|t| t.kind == ToolKind::Node) {
+                        continue;
+                    }
+                    match resolver.resolve(ToolKind::Node, &s.node_version) {
+                        Ok(tool) => tools.push(tool),
+                        Err(err) => missing.push(err),
+                    }
+                }
+                ToolSetupSpec::Rust(s) => {
+                    if tools.iter().any(|t| t.kind == ToolKind::Rust) {
+                        continue;
+                    }
+                    match resolver.resolve(ToolKind::Rust, &s.toolchain) {
+                        Ok(tool) => tools.push(tool),
+                        Err(err) => missing.push(err),
+                    }
+                }
+                ToolSetupSpec::Go(s) => {
+                    if tools.iter().any(|t| t.kind == ToolKind::Go) {
+                        continue;
+                    }
+                    let version = if let Some(v) = s
+                        .go_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        Ok(v.to_owned())
+                    } else if let Some(rel) = s.go_version_file.as_deref() {
+                        read_go_version_file(&work_dir, rel)
+                    } else {
+                        Ok(String::new())
+                    };
+                    match version.and_then(|v| resolver.resolve(ToolKind::Go, &v)) {
+                        Ok(tool) => tools.push(tool),
+                        Err(err) => missing.push(err),
+                    }
+                }
+                ToolSetupSpec::Uv(s) => {
+                    if !tools.iter().any(|t| t.kind == ToolKind::Uv) {
+                        let version = s.version.as_deref().unwrap_or("");
+                        match resolver.resolve(ToolKind::Uv, version) {
+                            Ok(tool) => tools.push(tool),
+                            Err(err) => missing.push(err),
+                        }
+                    }
+                    if let Some(py_ver) = s
+                        .python_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        if !tools.iter().any(|t| t.kind == ToolKind::Python) {
+                            match resolver.resolve(ToolKind::Python, py_ver) {
+                                Ok(tool) => tools.push(tool),
+                                Err(err) => missing.push(err),
+                            }
+                        }
+                    }
+                }
+                ToolSetupSpec::InstallTools(s) => {
+                    for req_tool in &s.tools {
+                        let req_str =
+                            install_tool_requested(&req_tool.name, req_tool.version.as_deref());
+                        if cli_tools.iter().any(|t| t.requested == req_str) {
+                            continue;
+                        }
+                        match resolver.resolve(ToolKind::CliTool, &req_str) {
+                            Ok(tool) => cli_tools.push(tool),
+                            Err(err) => missing.push(err),
+                        }
+                    }
+                }
             }
         }
-        let resolved_tools = tools
-            .iter()
-            .map(|t| ResolvedToolSummary {
-                kind: t.kind,
-                requested: t.requested.clone(),
-                resolved_version: t.resolved_version.clone(),
-            })
-            .collect();
         let mut pwsh = None;
         for step in &job.steps {
             if let StepKind::Run(run) = &step.kind {
@@ -173,27 +281,49 @@ impl StepRunner for WindowsStepRunner {
         if !missing.is_empty() {
             return Err(missing.join("\n"));
         }
+        let resolved_tools = tools
+            .iter()
+            .chain(cli_tools.iter())
+            .map(|t| ResolvedToolSummary {
+                kind: t.kind,
+                requested: t.requested.clone(),
+                resolved_version: t.resolved_version.clone(),
+            })
+            .collect();
 
         let pwsh = pwsh
             .map(|path| unpackaged_pwsh(path, &options.cache_root))
             .transpose()?;
 
-        let temp_root = plain_path(
-            fs::canonicalize(jobs_root(jailed)?)
-                .map_err(|e| format!("Failed to open the temporary folder: {e}"))?,
-        );
-        let job_tmp = tempfile::Builder::new()
-            .prefix("priism-job-")
-            .tempdir_in(temp_root)
-            .map_err(|e| format!("Failed to create the job folder: {e}"))?;
-        ensure_private_dir(&job_tmp.path().join("box"))?;
+        // Copy single-binary tools (`uv.exe`, optional sibling `uvx.exe`, `<tool>.exe`)
+        // into a staging folder outside `box/` so `%USERPROFILE%\.cargo` and
+        // `%USERPROFILE%\.local\bin` are never granted to the jail.
+        let staging_dir = job_tmp.path().join("tools").join("bin");
+        let mut staged_bin = None;
+        for tool in tools
+            .iter()
+            .filter(|t| t.kind == ToolKind::Uv)
+            .chain(cli_tools.iter())
+        {
+            stage_tool_bin(tool, &staging_dir)?;
+            if staged_bin.is_none() {
+                staged_bin = Some(plain_path(
+                    fs::canonicalize(&staging_dir)
+                        .map_err(|e| format!("Failed to prepare tool staging folder: {e}"))?,
+                ));
+            }
+        }
+
         let jail = if jailed {
-            let drive = JobDrive::new(&job_tmp.path().join("box"))
+            let drive = JobDrive::new(&box_dir)
                 .map_err(|e| format!("Failed to give the job a drive letter: {e}"))?;
             let mut readonly = Vec::new();
             for tool in &tools {
-                readonly.push(plain_path(tool.root_dir.clone()));
+                if !matches!(tool.kind, ToolKind::Uv | ToolKind::CliTool) {
+                    readonly.push(plain_path(tool.root_dir.clone()));
+                }
             }
+            readonly.extend(staged_bin.iter().cloned());
             readonly.extend(git_root());
             // Build tools look up installed Visual Studio versions here.
             readonly.extend(
@@ -222,6 +352,9 @@ impl StepRunner for WindowsStepRunner {
             cache: JobCacheLayout::for_job(&options.cache_root, scope, &job.id)?,
             limits: effective_limits.clone(),
             tools,
+            cli_tools,
+            staged_bin,
+            allow_network_prep: options.allow_network_prep,
             pwsh,
             store: match &options.artifacts_dir {
                 Some(dir) => Some(ArtifactStore::new(dir.clone())?),
@@ -234,17 +367,16 @@ impl StepRunner for WindowsStepRunner {
             extra_path: Vec::new(),
             job_tmp,
         };
-        for dir in [
-            "work",
-            "temp",
-            "venv",
-            "home/AppData/Roaming",
-            "home/AppData/Local",
-        ] {
-            ensure_private_dir(&session.dir(dir))?;
+        if session.tool(ToolKind::Go).is_some() {
+            for dir in ["home/gopath/bin", "home/cache/go-build", "home/cache/go-mod"] {
+                ensure_private_dir(&session.dir(dir))?;
+            }
         }
-        ensure_private_dir(&session.scripts())?;
-        materialize_snapshot(req, &session.dir("work"))?;
+        if session.tool(ToolKind::Uv).is_some() {
+            for dir in ["home/cache/uv", "home/uv-python"] {
+                ensure_private_dir(&session.dir(dir))?;
+            }
+        }
         Ok(Box::new(session))
     }
 }
@@ -262,6 +394,10 @@ struct WindowsJobSession {
     cache: JobCacheLayout,
     limits: ResourceLimits,
     tools: Vec<ResolvedTool>,
+    cli_tools: Vec<ResolvedTool>,
+    /// Read-only staging folder outside `box/` for single-binary tools (`uv`, `uvx`, `install-action`).
+    staged_bin: Option<PathBuf>,
+    allow_network_prep: bool,
     pwsh: Option<PathBuf>,
     store: Option<ArtifactStore>,
     uploaded: Vec<ArtifactRecord>,
@@ -316,6 +452,9 @@ impl JobSession for WindowsJobSession {
             },
             StepKind::SetupNode(_) => self.tool_ready(ToolKind::Node, start),
             StepKind::SetupRust(_) => self.tool_ready(ToolKind::Rust, start),
+            StepKind::SetupGo(_) => self.tool_ready(ToolKind::Go, start),
+            StepKind::SetupUv(_) => self.tool_ready(ToolKind::Uv, start),
+            StepKind::InstallAction(spec) => self.cli_tools_ready(spec, start),
             StepKind::UploadArtifact(spec) => {
                 let work = self.dir("work");
                 upload_artifact(self.store.as_ref(), &work, job, spec, &mut self.uploaded)
@@ -430,6 +569,24 @@ impl WindowsJobSession {
         }
     }
 
+    fn cli_tools_ready(&self, spec: &InstallActionSpec, start: Instant) -> StepOutcome {
+        let mut lines = Vec::with_capacity(spec.tools.len());
+        for req_tool in &spec.tools {
+            let req_str = install_tool_requested(&req_tool.name, req_tool.version.as_deref());
+            match self.cli_tools.iter().find(|t| t.requested == req_str) {
+                Some(t) => lines.push(format!(
+                    "{} {} is ready.",
+                    canonical_install_action_tool(&req_tool.name),
+                    t.resolved_version
+                )),
+                None => {
+                    return runner_error(format!("CLI tool '{req_str}' was not found."));
+                }
+            }
+        }
+        passed(lines.join("\n"), start)
+    }
+
     fn ensure_venv(&mut self, timeout_secs: u64) -> Result<(), StepOutcome> {
         if self.venv_ready {
             return Ok(());
@@ -470,9 +627,18 @@ impl WindowsJobSession {
         if self.venv_ready {
             path.push(self.seen("venv/Scripts"));
         }
+        if let Some(bin) = &self.staged_bin {
+            path.push(bin.clone());
+        }
         for tool in &self.tools {
+            if matches!(tool.kind, ToolKind::Uv | ToolKind::CliTool) {
+                continue;
+            }
             if let Some(bin) = tool_exe(tool).parent() {
                 path.push(bin.to_path_buf());
+            }
+            if tool.kind == ToolKind::Go {
+                path.push(self.seen("home/gopath").join("bin"));
             }
         }
         if let Some(git) = git_root() {
@@ -527,6 +693,26 @@ impl WindowsJobSession {
             .env("CARGO_HOME", caches[2]);
         if self.venv_ready {
             cmd.env("VIRTUAL_ENV", self.seen("venv"));
+        }
+        if let Some(go) = self.tool(ToolKind::Go) {
+            cmd.env("GOROOT", plain_path(go.root_dir.clone()))
+                .env("GOPATH", self.seen("home/gopath"))
+                .env("GOCACHE", self.seen("home/cache/go-build"))
+                .env("GOMODCACHE", self.seen("home/cache/go-mod"))
+                .env("GOTOOLCHAIN", "local")
+                .env("GOTELEMETRY", "off");
+            if !self.allow_network_prep {
+                cmd.env("GOPROXY", "off");
+            }
+        }
+        if self.tool(ToolKind::Uv).is_some() {
+            cmd.env("UV_CACHE_DIR", self.seen("home/cache/uv"))
+                .env("UV_NO_CONFIG", "1")
+                .env("UV_PYTHON_INSTALL_DIR", self.seen("home/uv-python"));
+            if !self.allow_network_prep {
+                cmd.env("UV_OFFLINE", "1")
+                    .env("UV_PYTHON_DOWNLOADS", "never");
+            }
         }
     }
 
@@ -675,6 +861,92 @@ fn uses_python(job: &JobPlan) -> bool {
 
 fn tool_exe(tool: &ResolvedTool) -> PathBuf {
     plain_path(tool.root_dir.join(&tool.executable_rel))
+}
+
+fn install_tool_requested(name: &str, version: Option<&str>) -> String {
+    match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => format!("{name}@{v}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Safely reads a Go version file (`go.mod`, `go.work`, `.go-version`) inside
+/// the materialized workspace, rejecting absolute paths, `..`, and symlink escapes.
+fn read_go_version_file(work_dir: &Path, rel: &str) -> Result<String, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return Err(format!("Invalid go-version-file path '{rel}'."));
+    }
+    let rel_path = Path::new(trimmed);
+    for comp in rel_path.components() {
+        if !matches!(comp, Component::Normal(_) | Component::CurDir) {
+            return Err(format!(
+                "go-version-file path '{rel}' must stay inside the workspace."
+            ));
+        }
+    }
+    let canonical_work = fs::canonicalize(work_dir)
+        .map_err(|e| format!("Failed to inspect workspace for go-version-file '{rel}': {e}"))?;
+    let target = fs::canonicalize(work_dir.join(rel_path))
+        .map_err(|e| format!("Failed to open go-version-file '{rel}': {e}"))?;
+    if !target.starts_with(&canonical_work) {
+        return Err(format!(
+            "go-version-file path '{rel}' escapes the workspace."
+        ));
+    }
+    let content = fs::read_to_string(&target)
+        .map_err(|e| format!("Failed to read go-version-file '{rel}': {e}"))?;
+    parse_go_version_file(&content)
+        .map_err(|e| format!("Failed to parse go-version-file '{rel}': {e}"))
+}
+
+/// Copies a resolved single-binary tool (`uv.exe`, optional sibling `uvx.exe`,
+/// or a `taiki-e/install-action` binary) into `staging_dir` outside `box/`.
+/// Only that single binary is copied, so sibling files in private folders like
+/// `%USERPROFILE%\.cargo` or `%USERPROFILE%\.local\bin` are never exposed.
+fn stage_tool_bin(tool: &ResolvedTool, staging_dir: &Path) -> Result<PathBuf, String> {
+    let exe = tool_exe(tool);
+    if !exe.is_file() {
+        return Err(format!(
+            "Resolved {} executable '{}' was not found.",
+            tool.kind.display_name(),
+            exe.display()
+        ));
+    }
+    let name = exe
+        .file_name()
+        .ok_or_else(|| format!("Resolved executable '{}' has no file name.", exe.display()))?;
+    ensure_private_dir(staging_dir)?;
+    let dest = staging_dir.join(name);
+    fs::copy(&exe, &dest).map_err(|e| {
+        format!(
+            "Failed to stage {} executable '{}': {e}",
+            tool.kind.display_name(),
+            exe.display()
+        )
+    })?;
+    if tool.kind == ToolKind::Uv {
+        if let Some(parent) = exe.parent() {
+            let sibling_name = if exe
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                "uvx.exe"
+            } else {
+                "uvx"
+            };
+            let uvx = parent.join(sibling_name);
+            if uvx.is_file() {
+                fs::copy(&uvx, staging_dir.join(sibling_name))
+                    .map_err(|e| format!("Failed to stage uvx executable '{}': {e}", uvx.display()))?;
+            }
+        }
+    }
+    Ok(dest)
 }
 
 fn system32() -> PathBuf {
@@ -1342,5 +1614,257 @@ jobs:
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or_else(|| panic!("{outcome:?}"));
         assert!((1..16).contains(&started), "{outcome:?}");
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn compile_fake_exe(out_exe: &Path, line: &str) {
+        if let Some(parent) = out_exe.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let src = out_exe.with_extension("rs");
+        fs::write(&src, format!("fn main() {{ println!({line:?}); }}\n")).unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = Command::new(rustc)
+            .arg(&src)
+            .arg("-o")
+            .arg(out_exe)
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&src);
+        assert!(
+            out.status.success(),
+            "rustc failed for {}: {}",
+            out_exe.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_with_repo_files(
+        yaml: &str,
+        files: &[(&str, &str)],
+        allow_network_prep: bool,
+    ) -> WorkflowRunResult {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+        fs::write(repo.join(".github/workflows/ci.yml"), yaml).unwrap();
+        for (rel, content) in files {
+            let path = repo.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, content).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.to_string_lossy().into_owned(),
+            revision: "HEAD".into(),
+            workflow_path: ".github/workflows/ci.yml".into(),
+        };
+        let plan = plan_from_snapshot(&req).unwrap();
+        assert!(plan.launchable, "{:?}", plan.diagnostics);
+        let options = ExecOptions {
+            allow_network_prep,
+            allow_unsandboxed: true,
+            limits: ResourceLimits::workflow_default(),
+            cache_root: tmp.path().join("cache"),
+            selected_jobs: None,
+            browser: BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: HostRegistry::default(),
+        };
+        execute_workflow_plan(&plan, &req, "test", &options, &WindowsStepRunner)
+    }
+
+    #[test]
+    fn setup_go_resolves_version_file_and_sets_env() {
+        let fake = tempfile::tempdir().unwrap();
+        let go_root = fake.path().join("go-1.23.4");
+        compile_fake_exe(
+            &go_root.join("bin/go.exe"),
+            "go version go1.23.4 windows/amd64",
+        );
+        let _guard = EnvGuard::set_path("PRIISM_GO_DIRS", &go_root);
+
+        let yaml = r#"
+on: push
+jobs:
+  go-job:
+    runs-on: windows-latest
+    env:
+      GOPROXY: https://example.invalid
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - shell: pwsh
+        run: |
+          go version
+          "GOROOT=$env:GOROOT"
+          "GOPATH=$env:GOPATH"
+          "GOCACHE=$env:GOCACHE"
+          "GOMODCACHE=$env:GOMODCACHE"
+          "GOTOOLCHAIN=$env:GOTOOLCHAIN"
+          "GOTELEMETRY=$env:GOTELEMETRY"
+          "GOPROXY=$env:GOPROXY"
+"#;
+        let result = run_with_repo_files(yaml, &[("go.mod", "module example.com/app\n\ngo 1.23\n")], false);
+        let log = outputs(&result);
+        assert!(result.passed, "{log}");
+        assert!(log.contains("Go 1.23.4 is ready."), "{log}");
+        assert!(log.contains("go version go1.23.4 windows/amd64"), "{log}");
+        assert!(log.contains("GOTOOLCHAIN=local"), "{log}");
+        assert!(log.contains("GOTELEMETRY=off"), "{log}");
+        assert!(log.contains("GOPROXY=off"), "{log}");
+        assert!(log.contains("home\\gopath"), "{log}");
+        assert!(log.contains("home\\cache\\go-build"), "{log}");
+        assert!(log.contains("home\\cache\\go-mod"), "{log}");
+    }
+
+    #[test]
+    fn setup_uv_stages_binaries_and_sets_offline_env() {
+        let fake = tempfile::tempdir().unwrap();
+        let private_dir = fake.path().join("private-bin");
+        compile_fake_exe(&private_dir.join("uv.exe"), "uv 0.5.14");
+        compile_fake_exe(&private_dir.join("uvx.exe"), "uvx 0.5.14");
+        fs::write(private_dir.join("credentials.toml"), "secret-token").unwrap();
+        let _guard = EnvGuard::set_path("PRIISM_UV_DIRS", &private_dir);
+
+        let yaml = r#"
+on: push
+jobs:
+  uv-job:
+    runs-on: windows-latest
+    env:
+      UV_OFFLINE: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.5.14"
+      - shell: pwsh
+        run: |
+          uv --version
+          uvx --version
+          $uvDir = Split-Path (Get-Command uv.exe).Source
+          "UV_DIR=$uvDir"
+          "HAS_SECRET=$(Test-Path (Join-Path $uvDir 'credentials.toml'))"
+          "UV_NO_CONFIG=$env:UV_NO_CONFIG"
+          "UV_OFFLINE=$env:UV_OFFLINE"
+          "UV_PYTHON_DOWNLOADS=$env:UV_PYTHON_DOWNLOADS"
+          "UV_CACHE_DIR=$env:UV_CACHE_DIR"
+          "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR"
+"#;
+        let result = run_with_repo_files(yaml, &[], false);
+        let log = outputs(&result);
+        assert!(result.passed, "{log}");
+        assert!(log.contains("uv 0.5.14 is ready."), "{log}");
+        assert!(log.contains("uvx 0.5.14"), "{log}");
+        assert!(log.contains("tools\\bin"), "{log}");
+        assert!(log.contains("HAS_SECRET=False"), "{log}");
+        assert!(log.contains("UV_NO_CONFIG=1"), "{log}");
+        assert!(log.contains("UV_OFFLINE=1"), "{log}");
+        assert!(log.contains("UV_PYTHON_DOWNLOADS=never"), "{log}");
+        assert!(log.contains("home\\cache\\uv"), "{log}");
+        assert!(log.contains("home\\uv-python"), "{log}");
+    }
+
+    #[test]
+    fn install_action_stages_binary_without_exposing_sibling_secret() {
+        let fake = tempfile::tempdir().unwrap();
+        let private_dir = fake.path().join("simulated-cargo-bin");
+        compile_fake_exe(&private_dir.join("cargo-nextest.exe"), "cargo-nextest 0.9.72");
+        fs::write(private_dir.join("credentials.toml"), "do-not-expose").unwrap();
+        let _guard = EnvGuard::set_path("PRIISM_TOOL_DIRS", &private_dir);
+
+        let yaml = r#"
+on: push
+jobs:
+  tool-job:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.72
+      - shell: pwsh
+        run: |
+          cargo-nextest --version
+          $toolDir = Split-Path (Get-Command cargo-nextest.exe).Source
+          "TOOL_DIR=$toolDir"
+          "HAS_SECRET=$(Test-Path (Join-Path $toolDir 'credentials.toml'))"
+"#;
+        let result = run_with_repo_files(yaml, &[], false);
+        let log = outputs(&result);
+        assert!(result.passed, "{log}");
+        assert!(log.contains("cargo-nextest 0.9.72 is ready."), "{log}");
+        assert!(log.contains("tools\\bin"), "{log}");
+        assert!(log.contains("HAS_SECRET=False"), "{log}");
+
+        // Direct unit check on staging helper: only the binary is copied into staging.
+        let staging = tempfile::tempdir().unwrap();
+        let resolved = ResolvedTool {
+            kind: ToolKind::CliTool,
+            requested: "nextest@0.9.72".to_owned(),
+            resolved_version: "0.9.72".to_owned(),
+            root_dir: private_dir.clone(),
+            executable_rel: PathBuf::from("cargo-nextest.exe"),
+            package_manager_rel: None,
+            is_system_usr: false,
+        };
+        let staged = stage_tool_bin(&resolved, staging.path()).unwrap();
+        assert!(staged.is_file());
+        assert!(!staging.path().join("credentials.toml").exists());
+    }
+
+    #[test]
+    fn read_go_version_file_rejects_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("go.mod"), "module x\n\ngo 1.22.5\n").unwrap();
+        assert_eq!(
+            read_go_version_file(tmp.path(), "go.mod").unwrap(),
+            "1.22.5"
+        );
+        assert!(read_go_version_file(tmp.path(), "../go.mod").is_err());
+        assert!(read_go_version_file(tmp.path(), "/etc/passwd").is_err());
+        assert!(read_go_version_file(tmp.path(), r"\windows\win.ini").is_err());
     }
 }

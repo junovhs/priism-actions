@@ -1,6 +1,7 @@
 use super::{
-    ActionRef, CheckoutSpec, Diagnostic, DiagnosticCode, DownloadArtifactSpec, MissingFilePolicy,
-    SetupNodeSpec, SetupPythonSpec, SetupRustSpec, Severity, StepKind, UploadArtifactSpec,
+    ActionRef, CheckoutSpec, Diagnostic, DiagnosticCode, DownloadArtifactSpec, InstallActionSpec,
+    InstallToolRequest, MissingFilePolicy, SetupGoSpec, SetupNodeSpec, SetupPythonSpec,
+    SetupRustSpec, SetupUvSpec, Severity, StepKind, UploadArtifactSpec,
 };
 use std::collections::BTreeMap;
 
@@ -64,6 +65,21 @@ pub fn is_cache_step(uses: &str) -> bool {
     parse_action_ref(uses).is_some_and(|action| is_cache(&action.repository))
 }
 
+/// Whether `uses` names a tool-setup action whose inputs are resolved before the first step runs.
+pub fn is_tool_setup_step(uses: &str) -> bool {
+    parse_action_ref(uses).is_some_and(|action| {
+        matches!(
+            action.repository.as_str(),
+            "actions/setup-python"
+                | "actions/setup-node"
+                | "actions/setup-go"
+                | "dtolnay/rust-toolchain"
+                | "astral-sh/setup-uv"
+                | "taiki-e/install-action"
+        )
+    })
+}
+
 pub fn plan_uses_step(
     uses: &str,
     with: &BTreeMap<String, String>,
@@ -102,6 +118,15 @@ pub fn plan_uses_step(
         }
         "dtolnay/rust-toolchain" => {
             plan_setup_rust(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        "actions/setup-go" => {
+            plan_setup_go(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        "astral-sh/setup-uv" => {
+            plan_setup_uv(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        "taiki-e/install-action" => {
+            plan_install_action(action_ref, with, step_path, job_id, step_index, diagnostics)
         }
         "actions/upload-artifact" => {
             plan_upload_artifact(action_ref, with, step_path, job_id, step_index, diagnostics)
@@ -518,6 +543,487 @@ fn plan_setup_rust(
     })
 }
 
+fn plan_setup_go(
+    action: ActionRef,
+    with: &BTreeMap<String, String>,
+    step_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StepKind {
+    let mut go_version: Option<String> = None;
+    let mut go_version_file: Option<String> = None;
+    let mut cache: Option<bool> = None;
+    let mut cache_dependency_path: Option<String> = None;
+
+    for (key, value) in with {
+        let input_path = format!("{step_path}.with.{key}");
+        match key.as_str() {
+            "go-version" => {
+                let v = value.trim();
+                if v.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "go-version for actions/setup-go cannot be empty.".to_string(),
+                    });
+                } else {
+                    go_version = Some(v.to_string());
+                }
+            }
+            "go-version-file" => {
+                if validate_safe_relative_path(
+                    value,
+                    "go-version-file",
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "actions/setup-go",
+                    diagnostics,
+                ) {
+                    go_version_file = Some(value.trim().to_string());
+                }
+            }
+            "cache" => match parse_bool_strict(value) {
+                Some(flag) => cache = Some(flag),
+                None => diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidValue,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Invalid cache '{value}' for actions/setup-go; expected true or false."
+                    ),
+                }),
+            },
+            "check-latest" => {
+                if parse_bool_strict(value).is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: format!(
+                            "Invalid check-latest '{value}' for actions/setup-go; expected true or false."
+                        ),
+                    });
+                }
+            }
+            "cache-dependency-path" => {
+                if validate_cache_dependency_path(
+                    value,
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "actions/setup-go",
+                    diagnostics,
+                ) {
+                    cache_dependency_path = Some(value.clone());
+                }
+            }
+            // Priism Actions uses the host architecture.
+            "architecture" => {
+                if value.trim().is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "architecture for actions/setup-go cannot be empty.".to_string(),
+                    });
+                }
+            }
+            other => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!("Unsupported input '{other}' for actions/setup-go."),
+                });
+            }
+        }
+    }
+
+    StepKind::SetupGo(SetupGoSpec {
+        action,
+        go_version,
+        go_version_file,
+        cache,
+        cache_dependency_path,
+    })
+}
+
+fn plan_setup_uv(
+    action: ActionRef,
+    with: &BTreeMap<String, String>,
+    step_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StepKind {
+    let mut version: Option<String> = None;
+    let mut python_version: Option<String> = None;
+    let mut enable_cache: Option<bool> = None;
+    let mut cache_dependency_glob: Option<String> = None;
+    let mut activate_environment = false;
+    let mut working_directory: Option<String> = None;
+
+    for (key, value) in with {
+        let input_path = format!("{step_path}.with.{key}");
+        match key.as_str() {
+            "version" => {
+                let v = value.trim();
+                if v.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "version for astral-sh/setup-uv cannot be empty.".to_string(),
+                    });
+                } else {
+                    version = Some(v.to_string());
+                }
+            }
+            "python-version" => {
+                let v = value.trim();
+                if v.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "python-version for astral-sh/setup-uv cannot be empty."
+                            .to_string(),
+                    });
+                } else {
+                    python_version = Some(v.to_string());
+                }
+            }
+            "enable-cache" => match parse_bool_strict(value) {
+                Some(flag) => enable_cache = Some(flag),
+                None => diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidValue,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Invalid enable-cache '{value}' for astral-sh/setup-uv; expected true or false."
+                    ),
+                }),
+            },
+            "activate-environment" => match parse_bool_strict(value) {
+                Some(flag) => activate_environment = flag,
+                None => diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InvalidValue,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Invalid activate-environment '{value}' for astral-sh/setup-uv; expected true or false."
+                    ),
+                }),
+            },
+            "prune-cache"
+            | "ignore-empty-workdir"
+            | "ignore-nothing-to-cache"
+            | "add-problem-matchers" => {
+                if parse_bool_strict(value).is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: format!(
+                            "Invalid {key} '{value}' for astral-sh/setup-uv; expected true or false."
+                        ),
+                    });
+                }
+            }
+            "cache-dependency-glob" => {
+                if validate_cache_dependency_path(
+                    value,
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "astral-sh/setup-uv",
+                    diagnostics,
+                ) {
+                    cache_dependency_glob = Some(value.clone());
+                }
+            }
+            "cache-suffix" => {}
+            "working-directory" => {
+                if validate_safe_relative_path(
+                    value,
+                    "working-directory",
+                    &input_path,
+                    job_id,
+                    step_index,
+                    "astral-sh/setup-uv",
+                    diagnostics,
+                ) {
+                    working_directory = Some(value.trim().to_string());
+                }
+            }
+            other => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!("Unsupported input '{other}' for astral-sh/setup-uv."),
+                });
+            }
+        }
+    }
+
+    StepKind::SetupUv(SetupUvSpec {
+        action,
+        version,
+        python_version,
+        enable_cache,
+        cache_dependency_glob,
+        activate_environment,
+        working_directory,
+    })
+}
+
+fn is_action_ref_version_or_branch(reference: &str) -> bool {
+    let r = reference.trim();
+    if r == "main" || r == "master" {
+        return true;
+    }
+    if let Some(rest) = r.strip_prefix('v') {
+        return rest.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_safe_install_tool_name_or_expr(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let mut rest = raw;
+    while let Some(start) = rest.find("${{") {
+        let before = &rest[..start];
+        if !before
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        let after_open = &rest[start + 3..];
+        let Some(end) = after_open.find("}}") else {
+            return false;
+        };
+        if after_open[..end].trim().is_empty() {
+            return false;
+        }
+        rest = &after_open[end + 2..];
+    }
+    rest.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_install_tool_version_or_expr(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('/') || raw.contains('\\') {
+        return false;
+    }
+    let mut rest = raw;
+    while let Some(start) = rest.find("${{") {
+        if rest[..start].contains(char::is_whitespace) {
+            return false;
+        }
+        let after_open = &rest[start + 3..];
+        let Some(end) = after_open.find("}}") else {
+            return false;
+        };
+        if after_open[..end].trim().is_empty() {
+            return false;
+        }
+        rest = &after_open[end + 2..];
+    }
+    !rest.contains(char::is_whitespace)
+}
+
+fn parse_install_tool_entry(
+    entry: &str,
+    input_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<InstallToolRequest> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (raw_name, raw_version) = match trimmed.split_once('@') {
+        Some((n, v)) => (n.trim(), Some(v.trim())),
+        None => (trimmed, None),
+    };
+    if !is_safe_install_tool_name_or_expr(raw_name) {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: DiagnosticCode::InvalidValue,
+            path: input_path.to_string(),
+            job_id: Some(job_id.to_string()),
+            step_index: Some(step_index),
+            message: format!(
+                "Invalid tool name '{raw_name}' for taiki-e/install-action; expected ASCII [a-zA-Z0-9._-]."
+            ),
+        });
+        return None;
+    }
+    let version = if let Some(v) = raw_version {
+        if !is_safe_install_tool_version_or_expr(v) {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::InvalidValue,
+                path: input_path.to_string(),
+                job_id: Some(job_id.to_string()),
+                step_index: Some(step_index),
+                message: format!(
+                    "Invalid tool version '{v}' for '{raw_name}' in taiki-e/install-action."
+                ),
+            });
+            return None;
+        }
+        Some(v.to_string())
+    } else {
+        None
+    };
+
+    Some(InstallToolRequest {
+        name: raw_name.to_string(),
+        version,
+    })
+}
+
+fn plan_install_action(
+    action: ActionRef,
+    with: &BTreeMap<String, String>,
+    step_path: &str,
+    job_id: &str,
+    step_index: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> StepKind {
+    let mut tools = Vec::new();
+    let mut has_tool_input = false;
+
+    for (key, value) in with {
+        let input_path = format!("{step_path}.with.{key}");
+        match key.as_str() {
+            "tool" => {
+                has_tool_input = true;
+                let entries = split_csv_or_multiline(value);
+                if entries.is_empty() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: "tool for taiki-e/install-action cannot be empty.".to_string(),
+                    });
+                } else {
+                    for entry in entries {
+                        if let Some(req) = parse_install_tool_entry(
+                            &entry,
+                            &input_path,
+                            job_id,
+                            step_index,
+                            diagnostics,
+                        ) {
+                            tools.push(req);
+                        }
+                    }
+                }
+            }
+            "checksum" => {
+                if parse_bool_strict(value).is_none() {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: format!(
+                            "Invalid checksum '{value}' for taiki-e/install-action; expected true or false."
+                        ),
+                    });
+                }
+            }
+            // Priism Actions never runs remote installers at step time.
+            "fallback" => {
+                let f = value.trim();
+                if !matches!(f, "none" | "cargo-binstall" | "cargo-install") {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: input_path,
+                        job_id: Some(job_id.to_string()),
+                        step_index: Some(step_index),
+                        message: format!(
+                            "Invalid fallback '{value}' for taiki-e/install-action; expected none, cargo-binstall, or cargo-install."
+                        ),
+                    });
+                }
+            }
+            other => {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: input_path,
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!("Unsupported input '{other}' for taiki-e/install-action."),
+                });
+            }
+        }
+    }
+
+    if !has_tool_input {
+        if !action.pinned_sha && !is_action_ref_version_or_branch(&action.reference) {
+            let uses_path = format!("{step_path}.uses");
+            if let Some(req) = parse_install_tool_entry(
+                &action.reference,
+                &uses_path,
+                job_id,
+                step_index,
+                diagnostics,
+            ) {
+                tools.push(req);
+            }
+        } else {
+            diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                code: DiagnosticCode::MissingRequiredField,
+                path: format!("{step_path}.with.tool"),
+                job_id: Some(job_id.to_string()),
+                step_index: Some(step_index),
+                message: "taiki-e/install-action requires 'with.tool'.".to_string(),
+            });
+        }
+    }
+
+    StepKind::InstallAction(InstallActionSpec { action, tools })
+}
+
 fn plan_upload_artifact(
     action: ActionRef,
     with: &BTreeMap<String, String>,
@@ -798,6 +1304,35 @@ fn validate_artifact_paths(
             });
             return false;
         }
+    }
+    true
+}
+
+fn validate_safe_relative_path(
+    value: &str,
+    field_name: &str,
+    input_path: &str,
+    job_id: &str,
+    step_index: usize,
+    action_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> bool {
+    let entry = value.trim();
+    if entry.is_empty()
+        || entry.contains('\0')
+        || entry.contains('\\')
+        || entry.starts_with('/')
+        || entry.split('/').any(|seg| seg == "..")
+    {
+        diagnostics.push(Diagnostic {
+            severity: Severity::Error,
+            code: DiagnosticCode::InvalidValue,
+            path: input_path.to_string(),
+            job_id: Some(job_id.to_string()),
+            step_index: Some(step_index),
+            message: format!("Invalid or escaping {field_name} '{entry}' for {action_name}."),
+        });
+        return false;
     }
     true
 }
@@ -1119,5 +1654,288 @@ mod tests {
             }
             other => panic!("expected DownloadArtifact, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn is_tool_setup_step_matches_all_supported_tool_actions() {
+        for uses in [
+            "actions/setup-python@v5",
+            "actions/setup-node@v4",
+            "actions/setup-go@v5",
+            "dtolnay/rust-toolchain@stable",
+            "astral-sh/setup-uv@v4",
+            "taiki-e/install-action@v2",
+            "taiki-e/install-action@cargo-nextest",
+        ] {
+            assert!(is_tool_setup_step(uses), "expected tool setup for {uses}");
+        }
+        for uses in [
+            "actions/checkout@v4",
+            "actions/cache@v4",
+            "actions/upload-artifact@v4",
+            "docker/login-action@v3",
+        ] {
+            assert!(
+                !is_tool_setup_step(uses),
+                "did not expect tool setup for {uses}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_setup_go() {
+        let mut diags = Vec::new();
+        let kind = plan_uses_step(
+            "actions/setup-go@v5",
+            &test_with(&[
+                ("go-version", "1.22.5"),
+                ("go-version-file", "go.mod"),
+                ("cache", "true"),
+                ("check-latest", "false"),
+                ("cache-dependency-path", "**/go.sum"),
+                ("architecture", "amd64"),
+            ]),
+            "jobs.test.steps[1]",
+            "test",
+            1,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        match kind {
+            StepKind::SetupGo(spec) => {
+                assert_eq!(spec.go_version.as_deref(), Some("1.22.5"));
+                assert_eq!(spec.go_version_file.as_deref(), Some("go.mod"));
+                assert_eq!(spec.cache, Some(true));
+                assert_eq!(spec.cache_dependency_path.as_deref(), Some("**/go.sum"));
+            }
+            other => panic!("expected SetupGo, got {other:?}"),
+        }
+
+        // Omitting both go-version and go-version-file is allowed (resolves highest host Go).
+        let mut empty_diags = Vec::new();
+        let empty_kind = plan_uses_step(
+            "actions/setup-go@v5",
+            &BTreeMap::new(),
+            "jobs.test.steps[1]",
+            "test",
+            1,
+            &mut empty_diags,
+        );
+        assert!(empty_diags.is_empty(), "diags: {empty_diags:?}");
+        assert!(matches!(empty_kind, StepKind::SetupGo(_)));
+
+        // Reject invalid path, non-bool cache, and unknown input.
+        let mut bad_diags = Vec::new();
+        plan_uses_step(
+            "actions/setup-go@v5",
+            &test_with(&[
+                ("go-version-file", "../go.mod"),
+                ("cache", "yes"),
+                ("token", "nope"),
+            ]),
+            "jobs.test.steps[1]",
+            "test",
+            1,
+            &mut bad_diags,
+        );
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue
+                && d.path.ends_with(".with.go-version-file")));
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue && d.path.ends_with(".with.cache")));
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::UnsupportedActionInput
+                && d.path.ends_with(".with.token")));
+    }
+
+    #[test]
+    fn parses_and_validates_setup_uv() {
+        let mut diags = Vec::new();
+        let kind = plan_uses_step(
+            "astral-sh/setup-uv@v4",
+            &test_with(&[
+                ("version", "0.5.0"),
+                ("python-version", "3.12"),
+                ("enable-cache", "true"),
+                ("prune-cache", "false"),
+                ("activate-environment", "true"),
+                ("ignore-empty-workdir", "true"),
+                ("ignore-nothing-to-cache", "false"),
+                ("add-problem-matchers", "true"),
+                ("cache-dependency-glob", "**/uv.lock"),
+                ("cache-suffix", "linux"),
+                ("working-directory", "services/api"),
+            ]),
+            "jobs.py.steps[1]",
+            "py",
+            1,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        match kind {
+            StepKind::SetupUv(spec) => {
+                assert_eq!(spec.version.as_deref(), Some("0.5.0"));
+                assert_eq!(spec.python_version.as_deref(), Some("3.12"));
+                assert_eq!(spec.enable_cache, Some(true));
+                assert_eq!(spec.cache_dependency_glob.as_deref(), Some("**/uv.lock"));
+                assert!(spec.activate_environment);
+                assert_eq!(spec.working_directory.as_deref(), Some("services/api"));
+            }
+            other => panic!("expected SetupUv, got {other:?}"),
+        }
+
+        // Reject escaping working-directory, empty version, invalid bool, unknown input.
+        let mut bad_diags = Vec::new();
+        plan_uses_step(
+            "astral-sh/setup-uv@v4",
+            &test_with(&[
+                ("version", "   "),
+                ("working-directory", "/etc"),
+                ("enable-cache", "maybe"),
+                ("unknown-flag", "1"),
+            ]),
+            "jobs.py.steps[1]",
+            "py",
+            1,
+            &mut bad_diags,
+        );
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue && d.path.ends_with(".with.version")));
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue
+                && d.path.ends_with(".with.working-directory")));
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue
+                && d.path.ends_with(".with.enable-cache")));
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::UnsupportedActionInput
+                && d.path.ends_with(".with.unknown-flag")));
+    }
+
+    #[test]
+    fn parses_and_validates_install_action_and_shorthand() {
+        // Multi-tool list with optional versions + ignored checksum/fallback.
+        let mut diags = Vec::new();
+        let kind = plan_uses_step(
+            "taiki-e/install-action@v2",
+            &test_with(&[
+                ("tool", "cargo-nextest@0.9.80, typos\njust"),
+                ("checksum", "true"),
+                ("fallback", "none"),
+            ]),
+            "jobs.rs.steps[1]",
+            "rs",
+            1,
+            &mut diags,
+        );
+        assert!(diags.is_empty(), "diags: {diags:?}");
+        match kind {
+            StepKind::InstallAction(spec) => {
+                assert_eq!(
+                    spec.tools,
+                    vec![
+                        InstallToolRequest {
+                            name: "cargo-nextest".to_string(),
+                            version: Some("0.9.80".to_string()),
+                        },
+                        InstallToolRequest {
+                            name: "typos".to_string(),
+                            version: None,
+                        },
+                        InstallToolRequest {
+                            name: "just".to_string(),
+                            version: None,
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected InstallAction, got {other:?}"),
+        }
+
+        // Shorthand ref: taiki-e/install-action@cargo-nextest.
+        let mut short_diags = Vec::new();
+        let short_kind = plan_uses_step(
+            "taiki-e/install-action@cargo-nextest",
+            &BTreeMap::new(),
+            "jobs.rs.steps[1]",
+            "rs",
+            1,
+            &mut short_diags,
+        );
+        assert!(short_diags.is_empty(), "diags: {short_diags:?}");
+        match short_kind {
+            StepKind::InstallAction(spec) => {
+                assert_eq!(
+                    spec.tools,
+                    vec![InstallToolRequest {
+                        name: "cargo-nextest".to_string(),
+                        version: None,
+                    }]
+                );
+            }
+            other => panic!("expected InstallAction, got {other:?}"),
+        }
+
+        // Version/branch/SHA refs without with.tool emit MissingRequiredField.
+        for ref_str in [
+            "taiki-e/install-action@v2",
+            "taiki-e/install-action@main",
+            "taiki-e/install-action@master",
+            "taiki-e/install-action@1111111111111111111111111111111111111111",
+        ] {
+            let mut missing_diags = Vec::new();
+            plan_uses_step(
+                ref_str,
+                &BTreeMap::new(),
+                "jobs.rs.steps[1]",
+                "rs",
+                1,
+                &mut missing_diags,
+            );
+            assert!(
+                missing_diags
+                    .iter()
+                    .any(|d| d.code == DiagnosticCode::MissingRequiredField
+                        && d.path.ends_with(".with.tool")),
+                "expected MissingRequiredField for {ref_str}, got {missing_diags:?}"
+            );
+        }
+
+        // Invalid tool name, invalid version, invalid fallback, unknown input.
+        let mut bad_diags = Vec::new();
+        plan_uses_step(
+            "taiki-e/install-action@v2",
+            &test_with(&[
+                ("tool", "bad/name, good@1/2"),
+                ("fallback", "curl-pipe-sh"),
+                ("extra", "nope"),
+            ]),
+            "jobs.rs.steps[1]",
+            "rs",
+            1,
+            &mut bad_diags,
+        );
+        assert!(
+            bad_diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::InvalidValue && d.path.ends_with(".with.tool"))
+                .count()
+                == 2,
+            "diags: {bad_diags:?}"
+        );
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidValue && d.path.ends_with(".with.fallback")));
+        assert!(bad_diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::UnsupportedActionInput
+                && d.path.ends_with(".with.extra")));
     }
 }

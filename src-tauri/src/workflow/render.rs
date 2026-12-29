@@ -279,7 +279,58 @@ fn format_tool_setup(setup: &ToolSetupSpec) -> String {
             }
             format!("rust {} ({})", spec.toolchain, extras.join(", "))
         }
+        ToolSetupSpec::Go(spec) => format_go_setup(spec),
+        ToolSetupSpec::Uv(spec) => format_uv_setup(spec),
+        ToolSetupSpec::InstallTools(spec) => format_install_action(spec),
     }
+}
+
+fn format_go_setup(spec: &super::SetupGoSpec) -> String {
+    let mut extras = vec![spec.action.raw.clone()];
+    if let Some(file) = &spec.go_version_file {
+        extras.push(format!("go-version-file={file}"));
+    }
+    if let Some(cache) = spec.cache {
+        extras.push(format!("cache={cache}"));
+    }
+    if let Some(path) = &spec.cache_dependency_path {
+        extras.push(format!("cache-dependency-path={path}"));
+    }
+    let version = spec.go_version.as_deref().unwrap_or("default");
+    format!("go {version} ({})", extras.join(", "))
+}
+
+fn format_uv_setup(spec: &super::SetupUvSpec) -> String {
+    let mut extras = vec![spec.action.raw.clone()];
+    if let Some(py) = &spec.python_version {
+        extras.push(format!("python-version={py}"));
+    }
+    if let Some(cache) = spec.enable_cache {
+        extras.push(format!("enable-cache={cache}"));
+    }
+    if let Some(glob) = &spec.cache_dependency_glob {
+        extras.push(format!("cache-dependency-glob={glob}"));
+    }
+    if spec.activate_environment {
+        extras.push("activate-environment=true".to_owned());
+    }
+    if let Some(wd) = &spec.working_directory {
+        extras.push(format!("working-directory={wd}"));
+    }
+    let version = spec.version.as_deref().unwrap_or("default");
+    format!("uv {version} ({})", extras.join(", "))
+}
+
+fn format_install_action(spec: &super::InstallActionSpec) -> String {
+    let tools: Vec<String> = spec
+        .tools
+        .iter()
+        .map(|t| match &t.version {
+            Some(v) => format!("{}@{v}", t.name),
+            None => t.name.clone(),
+        })
+        .collect();
+    format!("tools {} ({})", tools.join(","), spec.action.raw)
 }
 
 fn format_setup_details(
@@ -366,6 +417,19 @@ fn write_step(out: &mut String, step: &StepPlan) {
                 "        setup-rust: rust {} ({})",
                 spec.toolchain,
                 extras.join(", ")
+            );
+        }
+        StepKind::SetupGo(spec) => {
+            let _ = writeln!(out, "        setup-go: {}", format_go_setup(spec));
+        }
+        StepKind::SetupUv(spec) => {
+            let _ = writeln!(out, "        setup-uv: {}", format_uv_setup(spec));
+        }
+        StepKind::InstallAction(spec) => {
+            let _ = writeln!(
+                out,
+                "        install-action: {}",
+                format_install_action(spec)
             );
         }
         StepKind::UploadArtifact(spec) => {
@@ -545,5 +609,49 @@ jobs:
         assert!(text.contains("[ERROR] unsupported_action"));
         assert!(text.contains("job=test step=0"));
         assert!(text.contains("unsupported-action: docker/login-action@v3"));
+    }
+
+    #[test]
+    fn renders_setup_go_setup_uv_and_install_action_deterministically() {
+        let yaml = r#"
+name: Extra Tools
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          go-version-file: go.mod
+          cache: true
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.5.0"
+          python-version: "3.12"
+          activate-environment: true
+          working-directory: backend
+      - uses: taiki-e/install-action@cargo-nextest
+"#;
+        let plan = plan_workflow_yaml(
+            WorkflowSource::Inline {
+                workflow_path: ".github/workflows/tools.yml".to_owned(),
+            },
+            yaml,
+        );
+        assert!(plan.launchable, "diags: {:?}", plan.diagnostics);
+        let text1 = format_plan_text(&plan);
+        let text2 = format_plan_text(&plan);
+        assert_eq!(text1, text2);
+        assert!(text1.contains("setup-go: go 1.22 (actions/setup-go@v5, go-version-file=go.mod, cache=true)"));
+        assert!(text1.contains("setup-uv: uv 0.5.0 (astral-sh/setup-uv@v4, python-version=3.12, activate-environment=true, working-directory=backend)"));
+        assert!(text1.contains("install-action: tools cargo-nextest (taiki-e/install-action@cargo-nextest)"));
+        assert!(text1.contains("- go 1.22"));
+        assert!(text1.contains("- uv 0.5.0"));
+        assert!(text1.contains("- tools cargo-nextest"));
+
+        let json = format_plan_json(&plan).unwrap();
+        let parsed: WorkflowPlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, plan);
     }
 }

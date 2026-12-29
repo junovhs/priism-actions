@@ -222,6 +222,9 @@ pub enum StepKind {
     SetupPython(SetupPythonSpec),
     SetupNode(SetupNodeSpec),
     SetupRust(SetupRustSpec),
+    SetupGo(SetupGoSpec),
+    SetupUv(SetupUvSpec),
+    InstallAction(InstallActionSpec),
     UploadArtifact(UploadArtifactSpec),
     DownloadArtifact(DownloadArtifactSpec),
     Run(RunSpec),
@@ -278,6 +281,49 @@ pub struct SetupRustSpec {
     pub components: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupGoSpec {
+    pub action: ActionRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_version_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dependency_path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupUvSpec {
+    pub action: ActionRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_dependency_glob: Option<String>,
+    #[serde(default)]
+    pub activate_environment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallToolRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallActionSpec {
+    pub action: ActionRef,
+    pub tools: Vec<InstallToolRequest>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissingFilePolicy {
@@ -314,6 +360,9 @@ pub enum ToolSetupSpec {
     Python(SetupPythonSpec),
     Node(SetupNodeSpec),
     Rust(SetupRustSpec),
+    Go(SetupGoSpec),
+    Uv(SetupUvSpec),
+    InstallTools(InstallActionSpec),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

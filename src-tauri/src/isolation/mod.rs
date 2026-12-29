@@ -650,6 +650,33 @@ mod tests {
                     package_manager_rel: Some(PathBuf::from("bin/cargo")),
                     is_system_usr: false,
                 }),
+                ToolKind::Go => Ok(ResolvedTool {
+                    kind,
+                    requested: requested.to_owned(),
+                    resolved_version: "1.22.5".to_owned(),
+                    root_dir: PathBuf::from("/opt/fake-go"),
+                    executable_rel: PathBuf::from("bin/go"),
+                    package_manager_rel: None,
+                    is_system_usr: false,
+                }),
+                ToolKind::Uv => Ok(ResolvedTool {
+                    kind,
+                    requested: requested.to_owned(),
+                    resolved_version: "0.5.14".to_owned(),
+                    root_dir: PathBuf::from("/opt/fake-uv"),
+                    executable_rel: PathBuf::from("bin/uv"),
+                    package_manager_rel: None,
+                    is_system_usr: false,
+                }),
+                ToolKind::CliTool => Ok(ResolvedTool {
+                    kind,
+                    requested: requested.to_owned(),
+                    resolved_version: "installed".to_owned(),
+                    root_dir: PathBuf::from("/opt/fake-tools"),
+                    executable_rel: PathBuf::from("bin/cargo-nextest"),
+                    package_manager_rel: None,
+                    is_system_usr: false,
+                }),
             }
         }
     }

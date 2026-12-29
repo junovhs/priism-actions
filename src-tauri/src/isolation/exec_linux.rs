@@ -19,10 +19,13 @@ use crate::workflow::exec::{
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
 use crate::workflow::step_files::{StepFiles, StepUpdates, FILES};
-use crate::workflow::toolchain::{HostToolResolver, ResolvedTool, ToolKind, ToolResolver};
+use crate::workflow::toolchain::{
+    canonical_install_action_tool, parse_go_version_file, HostToolResolver, ResolvedTool, ToolKind,
+    ToolResolver,
+};
 use crate::workflow::{JobPlan, StepKind, StepPlan, ToolSetupSpec, WorkflowPlan};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +35,9 @@ use tempfile::TempDir;
 const PYTHON_MOUNT: &str = "/opt/priism/python";
 const NODE_MOUNT: &str = "/opt/priism/node";
 const RUST_MOUNT: &str = "/opt/priism/rust";
+const GO_MOUNT: &str = "/opt/priism/go";
+const UV_BIN_DIR: &str = "/opt/priism/uv/bin";
+const CLI_TOOLS_BIN_DIR: &str = "/opt/priism/tools/bin";
 const PLAYWRIGHT_MOUNT: &str = "/opt/priism/playwright";
 const BROWSER_MIN_TASKS_MAX: u32 = 512;
 
@@ -78,19 +84,32 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "CARGO_TARGET_DIR",
     "CARGO_NET_OFFLINE",
     "RUSTUP_HOME",
+    "GOROOT",
+    "GOPATH",
+    "GOCACHE",
+    "GOMODCACHE",
+    "GOPROXY",
+    "GOTOOLCHAIN",
+    "GOTELEMETRY",
+    "UV_CACHE_DIR",
+    "UV_NO_CONFIG",
+    "UV_OFFLINE",
+    "UV_PYTHON_DOWNLOADS",
+    "UV_PYTHON_PREFERENCE",
+    "UV_PYTHON_INSTALL_DIR",
 ];
 
 pub struct LinuxStepRunner;
 
-impl StepRunner for LinuxStepRunner {
-    fn open_job(
-        &self,
+impl LinuxStepRunner {
+    fn open_job_with_resolver(
         plan: &WorkflowPlan,
         job: &JobPlan,
         req: &SnapshotRequest,
         scope: &str,
         effective_limits: &ResourceLimits,
         options: &ExecOptions,
+        resolver: &HostToolResolver,
     ) -> Result<Box<dyn JobSession>, String> {
         if job.runner.host_os != crate::workflow::HostOs::Linux {
             let os_name = match job.runner.host_os {
@@ -120,18 +139,23 @@ impl StepRunner for LinuxStepRunner {
         let runner_temp_dir = job_tmp.path().join("runner-temp");
         let cargo_target_dir = job_tmp.path().join("cargo-target");
         let cargo_home_dir = job_tmp.path().join("cargo-home");
+        let gopath_dir = job_tmp.path().join("gopath");
+        let gocache_dir = job_tmp.path().join("gocache");
+        let uv_cache_dir = job_tmp.path().join("uv-cache");
         let hosts_file = job_tmp.path().join("hosts");
         ensure_private_dir(&work_dir)?;
         ensure_private_dir(&venv_dir)?;
         ensure_private_dir(&runner_temp_dir)?;
         ensure_private_dir(&cargo_target_dir)?;
         ensure_private_dir(&cargo_home_dir)?;
+        ensure_private_dir(&gopath_dir)?;
+        ensure_private_dir(&gocache_dir)?;
+        ensure_private_dir(&uv_cache_dir)?;
         fs::write(&hosts_file, "127.0.0.1 localhost\n::1 localhost\n")
             .map_err(|e| format!("Failed to write synthetic /etc/hosts: {e}"))?;
 
         materialize_snapshot(req, &work_dir)?;
 
-        let resolver = HostToolResolver::new();
         let backend = default_backend();
         let prep_policy = PrepPolicy {
             allow_network_fetch: options.allow_network_prep,
@@ -145,7 +169,7 @@ impl StepRunner for LinuxStepRunner {
             scope,
             Some(&job.id),
             &prep_policy,
-            &resolver,
+            resolver,
             backend.as_ref(),
         )?;
 
@@ -166,6 +190,9 @@ impl StepRunner for LinuxStepRunner {
         let mut python_tool: Option<ResolvedTool> = None;
         let mut node_tool: Option<ResolvedTool> = None;
         let mut rust_tool: Option<ResolvedTool> = None;
+        let mut go_tool: Option<ResolvedTool> = None;
+        let mut uv_tool: Option<ResolvedUv> = None;
+        let mut cli_tools: Vec<ResolvedCliTool> = Vec::new();
         let mut resolved_tools = Vec::new();
 
         for setup in &job.tool_setups {
@@ -197,6 +224,106 @@ impl StepRunner for LinuxStepRunner {
                     });
                     rust_tool = Some(tool);
                 }
+                ToolSetupSpec::Go(spec) if go_tool.is_none() => {
+                    let requested = if let Some(ref version) = spec.go_version {
+                        version.clone()
+                    } else if let Some(ref rel_file) = spec.go_version_file {
+                        let content = read_safe_work_file(&work_dir, rel_file)?;
+                        parse_go_version_file(&content).map_err(|e| {
+                            format!("Failed to parse go-version-file '{rel_file}': {e}")
+                        })?
+                    } else {
+                        String::new()
+                    };
+                    let tool = resolver.resolve(ToolKind::Go, &requested)?;
+                    resolved_tools.push(ResolvedToolSummary {
+                        kind: ToolKind::Go,
+                        requested: tool.requested.clone(),
+                        resolved_version: tool.resolved_version.clone(),
+                    });
+                    go_tool = Some(tool);
+                }
+                ToolSetupSpec::Uv(spec) => {
+                    if uv_tool.is_none() {
+                        let requested = spec.version.as_deref().unwrap_or("");
+                        let tool = resolver.resolve(ToolKind::Uv, requested)?;
+                        let uv_exe = tool.root_dir.join(&tool.executable_rel);
+                        let canonical_uv = fs::canonicalize(&uv_exe).map_err(|e| {
+                            format!(
+                                "Failed to canonicalize uv executable '{}': {e}",
+                                uv_exe.display()
+                            )
+                        })?;
+                        let canonical_uvx = canonical_uv.parent().and_then(|parent| {
+                            let candidate = parent.join("uvx");
+                            candidate
+                                .is_file()
+                                .then(|| fs::canonicalize(&candidate).ok())
+                                .flatten()
+                        });
+                        resolved_tools.push(ResolvedToolSummary {
+                            kind: ToolKind::Uv,
+                            requested: tool.requested.clone(),
+                            resolved_version: tool.resolved_version.clone(),
+                        });
+                        uv_tool = Some(ResolvedUv {
+                            tool,
+                            canonical_uv,
+                            canonical_uvx,
+                        });
+                    }
+                    if let Some(ref py_ver) = spec.python_version {
+                        if python_tool.is_none() {
+                            let py = resolver.resolve(ToolKind::Python, py_ver)?;
+                            resolved_tools.push(ResolvedToolSummary {
+                                kind: ToolKind::Python,
+                                requested: py.requested.clone(),
+                                resolved_version: py.resolved_version.clone(),
+                            });
+                            python_tool = Some(py);
+                        }
+                    }
+                }
+                ToolSetupSpec::InstallTools(spec) => {
+                    for tool_req in &spec.tools {
+                        let requested = match &tool_req.version {
+                            Some(ver) => format!("{}@{ver}", tool_req.name),
+                            None => tool_req.name.clone(),
+                        };
+                        let tool = resolver.resolve(ToolKind::CliTool, &requested)?;
+                        let exe_path = tool.root_dir.join(&tool.executable_rel);
+                        let canonical_exe = fs::canonicalize(&exe_path).map_err(|e| {
+                            format!(
+                                "Failed to canonicalize CLI tool executable '{}': {e}",
+                                exe_path.display()
+                            )
+                        })?;
+                        let exe_name = canonical_exe
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\0'))
+                            .ok_or_else(|| {
+                                format!(
+                                    "CLI tool '{}' resolved to invalid executable name '{}'.",
+                                    requested,
+                                    canonical_exe.display()
+                                )
+                            })?
+                            .to_owned();
+                        resolved_tools.push(ResolvedToolSummary {
+                            kind: ToolKind::CliTool,
+                            requested: tool.requested.clone(),
+                            resolved_version: tool.resolved_version.clone(),
+                        });
+                        if !cli_tools.iter().any(|existing| existing.exe_name == exe_name) {
+                            cli_tools.push(ResolvedCliTool {
+                                tool,
+                                exe_name,
+                                canonical_exe,
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -213,12 +340,18 @@ impl StepRunner for LinuxStepRunner {
             runner_temp_dir,
             cargo_target_dir,
             cargo_home_dir,
+            gopath_dir,
+            gocache_dir,
+            uv_cache_dir,
             hosts_file,
             cache,
             limits: effective_limits.clone(),
             python_tool,
             node_tool,
             rust_tool,
+            go_tool,
+            uv_tool,
+            cli_tools,
             browser_runtime,
             artifacts_store,
             uploaded_artifacts: Vec::new(),
@@ -230,6 +363,33 @@ impl StepRunner for LinuxStepRunner {
     }
 }
 
+impl StepRunner for LinuxStepRunner {
+    fn open_job(
+        &self,
+        plan: &WorkflowPlan,
+        job: &JobPlan,
+        req: &SnapshotRequest,
+        scope: &str,
+        effective_limits: &ResourceLimits,
+        options: &ExecOptions,
+    ) -> Result<Box<dyn JobSession>, String> {
+        let resolver = HostToolResolver::new();
+        Self::open_job_with_resolver(plan, job, req, scope, effective_limits, options, &resolver)
+    }
+}
+
+struct ResolvedUv {
+    tool: ResolvedTool,
+    canonical_uv: PathBuf,
+    canonical_uvx: Option<PathBuf>,
+}
+
+struct ResolvedCliTool {
+    tool: ResolvedTool,
+    exe_name: String,
+    canonical_exe: PathBuf,
+}
+
 struct LinuxJobSession {
     _job_tmp: TempDir,
     work_dir: PathBuf,
@@ -237,12 +397,18 @@ struct LinuxJobSession {
     runner_temp_dir: PathBuf,
     cargo_target_dir: PathBuf,
     cargo_home_dir: PathBuf,
+    gopath_dir: PathBuf,
+    gocache_dir: PathBuf,
+    uv_cache_dir: PathBuf,
     hosts_file: PathBuf,
     cache: JobCacheLayout,
     limits: ResourceLimits,
     python_tool: Option<ResolvedTool>,
     node_tool: Option<ResolvedTool>,
     rust_tool: Option<ResolvedTool>,
+    go_tool: Option<ResolvedTool>,
+    uv_tool: Option<ResolvedUv>,
+    cli_tools: Vec<ResolvedCliTool>,
     browser_runtime: Option<ResolvedBrowserRuntime>,
     artifacts_store: Option<ArtifactStore>,
     uploaded_artifacts: Vec<ArtifactRecord>,
@@ -295,6 +461,9 @@ impl JobSession for LinuxJobSession {
             StepKind::SetupPython(_) => self.run_setup_python(remaining_timeout_secs),
             StepKind::SetupNode(_) => self.run_setup_node(),
             StepKind::SetupRust(spec) => self.run_setup_rust(spec),
+            StepKind::SetupGo(spec) => self.run_setup_go(spec),
+            StepKind::SetupUv(spec) => self.run_setup_uv(spec),
+            StepKind::InstallAction(spec) => self.run_install_action(spec),
             StepKind::UploadArtifact(spec) => upload_artifact(
                 self.artifacts_store.as_ref(),
                 &self.work_dir,
@@ -432,6 +601,92 @@ impl LinuxJobSession {
         }
     }
 
+    fn run_setup_go(&self, spec: &crate::workflow::SetupGoSpec) -> StepOutcome {
+        let Some(tool) = &self.go_tool else {
+            return runner_error("Go toolchain was not resolved for setup-go step.");
+        };
+        let location = if tool.is_system_usr {
+            "/usr"
+        } else {
+            GO_MOUNT
+        };
+        let source_note = match (&spec.go_version, &spec.go_version_file) {
+            (None, Some(file)) => format!(" (from {file})"),
+            _ => String::new(),
+        };
+        StepOutcome {
+            status: StepStatus::Passed,
+            exit_code: Some(0),
+            failure_kind: None,
+            elapsed_ms: 0,
+            output: format!(
+                "Go {} mounted read-only at {location}{source_note} with GOPROXY=off, GOTOOLCHAIN=local, GOTELEMETRY=off.",
+                tool.resolved_version
+            ),
+            truncated: false,
+        }
+    }
+
+    fn run_setup_uv(&self, spec: &crate::workflow::SetupUvSpec) -> StepOutcome {
+        let Some(uv) = &self.uv_tool else {
+            return runner_error("uv was not resolved for setup-uv step.");
+        };
+        let py_note = if spec.python_version.is_some() {
+            match &self.python_tool {
+                Some(py) => format!(" with Python {}", py.resolved_version),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        StepOutcome {
+            status: StepStatus::Passed,
+            exit_code: Some(0),
+            failure_kind: None,
+            elapsed_ms: 0,
+            output: format!(
+                "uv {} mounted read-only at {UV_BIN_DIR}/uv{py_note} with UV_OFFLINE=1, UV_NO_CONFIG=1, UV_PYTHON_DOWNLOADS=never.",
+                uv.tool.resolved_version
+            ),
+            truncated: false,
+        }
+    }
+
+    fn run_install_action(&self, spec: &crate::workflow::InstallActionSpec) -> StepOutcome {
+        let mut names = Vec::with_capacity(spec.tools.len());
+        for req in &spec.tools {
+            let requested = match &req.version {
+                Some(ver) => format!("{}@{ver}", req.name),
+                None => req.name.clone(),
+            };
+            let canonical_name = canonical_install_action_tool(&req.name);
+            let Some(found) = self
+                .cli_tools
+                .iter()
+                .find(|t| t.tool.requested == requested || t.exe_name == canonical_name)
+            else {
+                return runner_error(format!(
+                    "CLI tool '{requested}' was not resolved for install-action step."
+                ));
+            };
+            names.push(format!(
+                "{} ({})",
+                found.exe_name, found.tool.resolved_version
+            ));
+        }
+        StepOutcome {
+            status: StepStatus::Passed,
+            exit_code: Some(0),
+            failure_kind: None,
+            elapsed_ms: 0,
+            output: format!(
+                "Installed CLI tool binaries mounted read-only at {CLI_TOOLS_BIN_DIR}: {}.",
+                names.join(", ")
+            ),
+            truncated: false,
+        }
+    }
+
     fn run_shell_step(
         &self,
         job: &JobPlan,
@@ -471,6 +726,17 @@ impl LinuxJobSession {
         if let Some(ref rust) = self.rust_tool {
             let (_, _, bin_dir) = sandbox_tool_paths(rust, RUST_MOUNT);
             path_parts.push(bin_dir);
+        }
+        if let Some(ref go) = self.go_tool {
+            let (_, _, bin_dir) = sandbox_tool_paths(go, GO_MOUNT);
+            path_parts.push(bin_dir);
+            path_parts.push("/tmp/gopath/bin".to_owned());
+        }
+        if self.uv_tool.is_some() {
+            path_parts.push(UV_BIN_DIR.to_owned());
+        }
+        if !self.cli_tools.is_empty() {
+            path_parts.push(CLI_TOOLS_BIN_DIR.to_owned());
         }
         path_parts.push("/usr/bin:/bin".to_owned());
         let path_env = path_parts.join(":");
@@ -586,6 +852,72 @@ impl LinuxJobSession {
             ]);
         }
 
+        if let Some(ref go) = self.go_tool {
+            if !go.is_system_usr {
+                cmd.arg("--ro-bind").arg(&go.root_dir).arg(GO_MOUNT);
+                cmd.args(["--setenv", "GOROOT", GO_MOUNT]);
+            }
+            cmd.arg("--bind").arg(&self.gopath_dir).arg("/tmp/gopath");
+            cmd.arg("--bind").arg(&self.gocache_dir).arg("/tmp/gocache");
+            cmd.args([
+                "--setenv",
+                "GOPATH",
+                "/tmp/gopath",
+                "--setenv",
+                "GOCACHE",
+                "/tmp/gocache",
+                "--setenv",
+                "GOMODCACHE",
+                "/tmp/gopath/pkg/mod",
+                "--setenv",
+                "GOPROXY",
+                "off",
+                "--setenv",
+                "GOTOOLCHAIN",
+                "local",
+                "--setenv",
+                "GOTELEMETRY",
+                "off",
+            ]);
+        }
+
+        if let Some(ref uv) = self.uv_tool {
+            let target_uv = format!("{UV_BIN_DIR}/uv");
+            cmd.arg("--ro-bind").arg(&uv.canonical_uv).arg(&target_uv);
+            if let Some(ref canonical_uvx) = uv.canonical_uvx {
+                let target_uvx = format!("{UV_BIN_DIR}/uvx");
+                cmd.arg("--ro-bind").arg(canonical_uvx).arg(&target_uvx);
+            }
+            cmd.arg("--bind")
+                .arg(&self.uv_cache_dir)
+                .arg("/tmp/uv-cache");
+            cmd.args([
+                "--setenv",
+                "UV_CACHE_DIR",
+                "/tmp/uv-cache",
+                "--setenv",
+                "UV_NO_CONFIG",
+                "1",
+                "--setenv",
+                "UV_OFFLINE",
+                "1",
+                "--setenv",
+                "UV_PYTHON_DOWNLOADS",
+                "never",
+                "--setenv",
+                "UV_PYTHON_PREFERENCE",
+                "only-system",
+                "--setenv",
+                "UV_PYTHON_INSTALL_DIR",
+                "/tmp/uv-python",
+            ]);
+        }
+
+        for cli in &self.cli_tools {
+            let target = format!("{CLI_TOOLS_BIN_DIR}/{}", cli.exe_name);
+            cmd.arg("--ro-bind").arg(&cli.canonical_exe).arg(&target);
+        }
+
         if let Some(files) = &self.step_files {
             cmd.arg("--bind").arg(files.path()).arg("/tmp/step-files");
             for (variable, file) in FILES {
@@ -651,6 +983,47 @@ fn sandbox_tool_paths(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/usr/bin".to_owned());
     (base, exe.to_string_lossy().into_owned(), bin_dir)
+}
+
+fn read_safe_work_file(work_dir: &Path, rel_file: &str) -> Result<String, String> {
+    if rel_file.is_empty() || rel_file.contains('\0') || rel_file.contains('\\') {
+        return Err(format!(
+            "go-version-file path '{rel_file}' is invalid."
+        ));
+    }
+    let rel_path = Path::new(rel_file);
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "go-version-file path '{rel_file}' must be relative to workspace."
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "go-version-file path '{rel_file}' must not escape workspace."
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(format!("go-version-file path '{rel_file}' is empty."));
+    }
+    let canonical_work = fs::canonicalize(work_dir)
+        .map_err(|e| format!("Failed to canonicalize workspace directory: {e}"))?;
+    let candidate = canonical_work.join(&clean);
+    let canonical_file = fs::canonicalize(&candidate)
+        .map_err(|e| format!("Failed to resolve go-version-file '{rel_file}': {e}"))?;
+    if !canonical_file.starts_with(&canonical_work) {
+        return Err(format!(
+            "go-version-file path '{rel_file}' escapes workspace."
+        ));
+    }
+    fs::read_to_string(&canonical_file)
+        .map_err(|e| format!("Failed to read go-version-file '{rel_file}': {e}"))
 }
 
 fn build_offline_sandbox_cmd(
@@ -1826,5 +2199,282 @@ jobs:
         let resolved = resolver.resolve(ToolKind::Rust, "1.90").unwrap();
         assert_eq!(resolved.resolved_version, "1.90.0");
         assert_eq!(resolved.root_dir, fs::canonicalize(&v190).unwrap());
+    }
+
+    struct TestLinuxStepRunner(HostToolResolver);
+
+    impl StepRunner for TestLinuxStepRunner {
+        fn open_job(
+            &self,
+            plan: &WorkflowPlan,
+            job: &JobPlan,
+            req: &SnapshotRequest,
+            scope: &str,
+            effective_limits: &ResourceLimits,
+            options: &ExecOptions,
+        ) -> Result<Box<dyn JobSession>, String> {
+            LinuxStepRunner::open_job_with_resolver(
+                plan,
+                job,
+                req,
+                scope,
+                effective_limits,
+                options,
+                &self.0,
+            )
+        }
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn default_offline_opts(cache_dir: &Path) -> ExecOptions {
+        ExecOptions {
+            allow_network_prep: false,
+            allow_unsandboxed: false,
+            limits: ResourceLimits {
+                cpu_cores: 1,
+                memory_mib: 512,
+                timeout_secs: 30,
+                tasks_max: 64,
+            },
+            cache_root: cache_dir.to_path_buf(),
+            selected_jobs: None,
+            browser: crate::workflow::browser::BrowserProfileConfig::default(),
+            artifacts_dir: None,
+            host_registry: crate::isolation::hosts::HostRegistry::default(),
+        }
+    }
+
+    #[test]
+    fn setup_go_version_file_runs_offline_in_sandbox() {
+        let go_root = tempfile::tempdir().unwrap();
+        write_executable(
+            &go_root.path().join("bin/go"),
+            "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo 'go version go1.22.5 linux/amd64'; else echo \"go $*\"; fi\n",
+        );
+
+        let yaml = r#"
+name: GoOffline
+on: [push]
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    env:
+      GOPROXY: https://proxy.golang.org
+      GOTOOLCHAIN: auto
+      GOTELEMETRY: on
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check Go env and offline settings
+        run: |
+          command -v go | grep -q '^/opt/priism/go/bin/go$'
+          go version | grep -q 'go1.22.5'
+          test "$GOROOT" = "/opt/priism/go"
+          test "$GOPATH" = "/tmp/gopath"
+          test "$GOCACHE" = "/tmp/gocache"
+          test "$GOMODCACHE" = "/tmp/gopath/pkg/mod"
+          test "$GOPROXY" = "off"
+          test "$GOTOOLCHAIN" = "local"
+          test "$GOTELEMETRY" = "off"
+          ! touch /opt/priism/go/ro-check 2>/dev/null
+          touch /tmp/gopath/rw-check /tmp/gocache/rw-check
+          echo "GO_OFFLINE_OK"
+"#;
+        let (repo, sha) = create_temp_git_repo(&[
+            (".github/workflows/ci.yml", yaml),
+            ("go.mod", "module example.com/demo\n\ngo 1.22\n"),
+        ]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            yaml,
+        );
+        let opts = default_offline_opts(cache_dir.path());
+        let runner = TestLinuxStepRunner(
+            HostToolResolver::new().with_go_dirs(vec![go_root.path().to_path_buf()]),
+        );
+
+        let result = execute_workflow_plan(&plan, &req, "test/go-offline", &opts, &runner);
+        assert!(
+            result.passed,
+            "expected Go offline workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        assert!(result.jobs[0]
+            .resolved_tools
+            .iter()
+            .any(|t| t.kind == ToolKind::Go && t.resolved_version == "1.22.5"));
+        assert!(result.jobs[0].steps[1].output.contains("from go.mod"));
+        assert!(result.jobs[0].steps[2].output.contains("GO_OFFLINE_OK"));
+    }
+
+    #[test]
+    fn setup_uv_file_level_bind_and_offline_env_in_sandbox() {
+        let uv_dir = tempfile::tempdir().unwrap();
+        write_executable(
+            &uv_dir.path().join("uv"),
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'uv 0.5.14'; else echo \"uv $*\"; fi\n",
+        );
+        write_executable(
+            &uv_dir.path().join("uvx"),
+            "#!/bin/sh\necho 'uvx 0.5.14'\n",
+        );
+        let secret_path = uv_dir.path().join("secret.txt");
+        fs::write(&secret_path, "DO_NOT_LEAK_UV_SIBLING").unwrap();
+
+        let yaml = format!(
+            r#"
+name: UvOffline
+on: [push]
+jobs:
+  uv:
+    runs-on: ubuntu-latest
+    env:
+      UV_OFFLINE: "0"
+      UV_NO_CONFIG: "0"
+      UV_PYTHON_DOWNLOADS: automatic
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.5"
+      - name: Check uv offline env and file-level isolation
+        run: |
+          command -v uv | grep -q '^/opt/priism/uv/bin/uv$'
+          command -v uvx | grep -q '^/opt/priism/uv/bin/uvx$'
+          uv --version | grep -q 'uv 0.5.14'
+          uvx | grep -q 'uvx 0.5.14'
+          test ! -e /opt/priism/uv/bin/secret.txt
+          test ! -e "{}"
+          test "$UV_CACHE_DIR" = "/tmp/uv-cache"
+          test "$UV_NO_CONFIG" = "1"
+          test "$UV_OFFLINE" = "1"
+          test "$UV_PYTHON_DOWNLOADS" = "never"
+          test "$UV_PYTHON_PREFERENCE" = "only-system"
+          test "$UV_PYTHON_INSTALL_DIR" = "/tmp/uv-python"
+          touch /tmp/uv-cache/rw-check
+          echo "UV_OFFLINE_OK"
+"#,
+            secret_path.display()
+        );
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", &yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            &yaml,
+        );
+        let opts = default_offline_opts(cache_dir.path());
+        let runner = TestLinuxStepRunner(
+            HostToolResolver::new().with_uv_dirs(vec![uv_dir.path().to_path_buf()]),
+        );
+
+        let result = execute_workflow_plan(&plan, &req, "test/uv-offline", &opts, &runner);
+        assert!(
+            result.passed,
+            "expected uv offline workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        assert!(result.jobs[0]
+            .resolved_tools
+            .iter()
+            .any(|t| t.kind == ToolKind::Uv && t.resolved_version == "0.5.14"));
+        assert!(result.jobs[0].steps[2].output.contains("UV_OFFLINE_OK"));
+    }
+
+    #[test]
+    fn install_action_file_level_bind_hides_sibling_secret_in_sandbox() {
+        let tool_dir = tempfile::tempdir().unwrap();
+        write_executable(
+            &tool_dir.path().join("cargo-nextest"),
+            "#!/bin/sh\necho 'cargo-nextest 0.9.81'\n",
+        );
+        let secret_path = tool_dir.path().join("credentials.toml");
+        fs::write(&secret_path, "[registry]\ntoken = \"SUPER_SECRET\"\n").unwrap();
+
+        let yaml = format!(
+            r#"
+name: InstallActionIsolation
+on: [push]
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Check tool present and sibling secret hidden
+        run: |
+          command -v cargo-nextest | grep -q '^/opt/priism/tools/bin/cargo-nextest$'
+          cargo-nextest --version | grep -q 'cargo-nextest 0.9.81'
+          test ! -e /opt/priism/tools/bin/credentials.toml
+          test ! -e "{}"
+          test "$(ls -A /opt/priism/tools/bin)" = "cargo-nextest"
+          ! touch /opt/priism/tools/bin/ro-check 2>/dev/null
+          echo "INSTALL_ACTION_OK"
+"#,
+            secret_path.display()
+        );
+        let (repo, sha) = create_temp_git_repo(&[(".github/workflows/ci.yml", &yaml)]);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let req = SnapshotRequest::GitCommit {
+            repo_path: repo.path().to_string_lossy().into_owned(),
+            revision: sha.clone(),
+            workflow_path: ".github/workflows/ci.yml".to_owned(),
+        };
+        let plan = parse_workflow_yaml(
+            WorkflowSource::GitSnapshot {
+                repo_path: repo.path().to_string_lossy().into_owned(),
+                revision: sha,
+                workflow_path: ".github/workflows/ci.yml".to_owned(),
+            },
+            &yaml,
+        );
+        let opts = default_offline_opts(cache_dir.path());
+        let runner = TestLinuxStepRunner(
+            HostToolResolver::new().with_tool_dirs(vec![tool_dir.path().to_path_buf()]),
+        );
+
+        let result = execute_workflow_plan(&plan, &req, "test/install-action", &opts, &runner);
+        assert!(
+            result.passed,
+            "expected install-action workflow pass, got:\n{}",
+            crate::workflow::exec::format_run_text(&result)
+        );
+        assert!(result.jobs[0]
+            .resolved_tools
+            .iter()
+            .any(|t| t.kind == ToolKind::CliTool && t.resolved_version == "0.9.81"));
+        assert!(result.jobs[0].steps[2]
+            .output
+            .contains("INSTALL_ACTION_OK"));
     }
 }

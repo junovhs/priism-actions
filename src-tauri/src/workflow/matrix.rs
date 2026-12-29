@@ -361,6 +361,23 @@ pub fn each_text(kind: &mut StepKind, visit: &mut dyn FnMut(&mut String, bool)) 
             texts.extend(&mut spec.targets);
             texts.extend(&mut spec.components);
         }
+        StepKind::SetupGo(spec) => {
+            texts.extend(&mut spec.go_version);
+            texts.extend(&mut spec.go_version_file);
+            texts.extend(&mut spec.cache_dependency_path);
+        }
+        StepKind::SetupUv(spec) => {
+            texts.extend(&mut spec.version);
+            texts.extend(&mut spec.python_version);
+            texts.extend(&mut spec.cache_dependency_glob);
+            texts.extend(&mut spec.working_directory);
+        }
+        StepKind::InstallAction(spec) => {
+            for tool in &mut spec.tools {
+                texts.push(&mut tool.name);
+                texts.extend(&mut tool.version);
+            }
+        }
         StepKind::UploadArtifact(spec) => {
             texts.push(&mut spec.name);
             texts.extend(&mut spec.paths);
@@ -388,6 +405,9 @@ pub fn tool_setups(steps: &[StepPlan]) -> Vec<ToolSetupSpec> {
             StepKind::SetupPython(spec) => Some(ToolSetupSpec::Python(spec.clone())),
             StepKind::SetupNode(spec) => Some(ToolSetupSpec::Node(spec.clone())),
             StepKind::SetupRust(spec) => Some(ToolSetupSpec::Rust(spec.clone())),
+            StepKind::SetupGo(spec) => Some(ToolSetupSpec::Go(spec.clone())),
+            StepKind::SetupUv(spec) => Some(ToolSetupSpec::Uv(spec.clone())),
+            StepKind::InstallAction(spec) => Some(ToolSetupSpec::InstallTools(spec.clone())),
             _ => None,
         })
         .collect()
@@ -715,5 +735,64 @@ jobs:
             .filter(|d| d.code == DiagnosticCode::UnsupportedExpression)
             .count();
         assert!(expr_errors >= 3, "diags: {:?}", p.diagnostics);
+    }
+
+    #[test]
+    fn interpolates_go_uv_and_install_action_matrix_fields() {
+        let p = plan(
+            r#"
+on: push
+jobs:
+  tools:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ["1.22", "1.23"]
+        include:
+          - go: "1.22"
+            uv: "0.5.0"
+            py: "3.12"
+            tool: cargo-nextest
+            tool_ver: "0.9.80"
+          - go: "1.23"
+            uv: "0.5.1"
+            py: "3.13"
+            tool: just
+            tool_ver: "1.36.0"
+    steps:
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: ${{ matrix.uv }}
+          python-version: ${{ matrix.py }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: "${{ matrix.tool }}@${{ matrix.tool_ver }}"
+"#,
+        );
+        assert!(p.launchable, "diags: {:?}", p.diagnostics);
+        assert_eq!(p.jobs.len(), 2);
+        let first = &p.jobs[0];
+        assert_eq!(first.tool_setups.len(), 3);
+        match &first.tool_setups[0] {
+            ToolSetupSpec::Go(spec) => assert_eq!(spec.go_version.as_deref(), Some("1.22")),
+            other => panic!("expected Go, got {other:?}"),
+        }
+        match &first.tool_setups[1] {
+            ToolSetupSpec::Uv(spec) => {
+                assert_eq!(spec.version.as_deref(), Some("0.5.0"));
+                assert_eq!(spec.python_version.as_deref(), Some("3.12"));
+            }
+            other => panic!("expected Uv, got {other:?}"),
+        }
+        match &first.tool_setups[2] {
+            ToolSetupSpec::InstallTools(spec) => {
+                assert_eq!(spec.tools[0].name, "cargo-nextest");
+                assert_eq!(spec.tools[0].version.as_deref(), Some("0.9.80"));
+            }
+            other => panic!("expected InstallTools, got {other:?}"),
+        }
     }
 }
