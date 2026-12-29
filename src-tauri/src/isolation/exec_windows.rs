@@ -130,6 +130,9 @@ impl StepRunner for WindowsStepRunner {
                 ToolSetupSpec::Python(s) => (ToolKind::Python, &s.python_version),
                 ToolSetupSpec::Node(s) => (ToolKind::Node, &s.node_version),
                 ToolSetupSpec::Rust(s) => (ToolKind::Rust, &s.toolchain),
+                ToolSetupSpec::Go(_) => return Err("actions/setup-go is not yet implemented on Windows.".to_owned()),
+                ToolSetupSpec::Uv(_) => return Err("astral-sh/setup-uv is not yet implemented on Windows.".to_owned()),
+                ToolSetupSpec::InstallTools(_) => return Err("taiki-e/install-action is not yet implemented on Windows.".to_owned()),
             };
             if tools.iter().any(|t| t.kind == kind) {
                 continue;
@@ -316,6 +319,9 @@ impl JobSession for WindowsJobSession {
             },
             StepKind::SetupNode(_) => self.tool_ready(ToolKind::Node, start),
             StepKind::SetupRust(_) => self.tool_ready(ToolKind::Rust, start),
+            StepKind::SetupGo(_) => runner_error("actions/setup-go is not yet implemented on Windows."),
+            StepKind::SetupUv(_) => runner_error("astral-sh/setup-uv is not yet implemented on Windows."),
+            StepKind::InstallAction(_) => runner_error("taiki-e/install-action is not yet implemented on Windows."),
             StepKind::UploadArtifact(spec) => {
                 let work = self.dir("work");
                 upload_artifact(self.store.as_ref(), &work, job, spec, &mut self.uploaded)

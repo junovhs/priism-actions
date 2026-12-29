@@ -2039,7 +2039,7 @@ fn parse_step(
                     "Step with 'uses' cannot specify 'working-directory'.",
                 );
             }
-            if u.starts_with("actions/setup-") || u.starts_with("dtolnay/rust-toolchain@") {
+            if actions::is_tool_setup_step(&u) {
                 // Tools are found before the first step runs.
                 for (key, value) in &with {
                     if Template::parse(value).is_ok_and(|t| t.uses("steps")) {
@@ -2902,5 +2902,48 @@ jobs:
             .diagnostics
             .iter()
             .any(|d| d.severity == Severity::Error && d.job_id.as_deref() == Some("deploy")));
+    }
+
+    #[test]
+    fn rejects_steps_secrets_and_github_token_in_new_tool_setup_actions() {
+        let yaml = r#"
+on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - id: ver
+        run: echo "v=1.22" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.ver.outputs.v }}
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: ${{ steps.ver.outputs.v }}
+          github-token: ${{ secrets.GH_TOKEN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: ${{ steps.ver.outputs.v }}
+          token: ${{ github.token }}
+"#;
+        let plan = parse_workflow_yaml(inline(), yaml);
+        assert!(!plan.launchable);
+        let step_expr_errors: Vec<_> = plan
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code == DiagnosticCode::UnsupportedExpression
+                    && d.message.contains("cannot come from an earlier step")
+            })
+            .collect();
+        assert_eq!(step_expr_errors.len(), 3, "diags: {:?}", plan.diagnostics);
+        assert!(plan.diagnostics.iter().any(|d| {
+            d.code == DiagnosticCode::UnsupportedExpression
+                && d.path.contains("steps[2].with.github-token")
+        }));
+        assert!(plan.diagnostics.iter().any(|d| {
+            d.code == DiagnosticCode::UnsupportedExpression
+                && d.path.contains("steps[3].with.token")
+        }));
     }
 }

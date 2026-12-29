@@ -165,6 +165,9 @@ pub fn step_kind_label(kind: &StepKind) -> &'static str {
         StepKind::SetupPython(_) => "setup_python",
         StepKind::SetupNode(_) => "setup_node",
         StepKind::SetupRust(_) => "setup_rust",
+        StepKind::SetupGo(_) => "setup_go",
+        StepKind::SetupUv(_) => "setup_uv",
+        StepKind::InstallAction(_) => "install_action",
         StepKind::UploadArtifact(_) => "upload_artifact",
         StepKind::DownloadArtifact(_) => "download_artifact",
         StepKind::Run(_) => "run",
@@ -179,6 +182,9 @@ pub fn step_command_value(kind: &StepKind) -> Option<String> {
         StepKind::SetupPython(s) => Some(s.action.raw.clone()),
         StepKind::SetupNode(s) => Some(s.action.raw.clone()),
         StepKind::SetupRust(s) => Some(s.action.raw.clone()),
+        StepKind::SetupGo(s) => Some(s.action.raw.clone()),
+        StepKind::SetupUv(s) => Some(s.action.raw.clone()),
+        StepKind::InstallAction(s) => Some(s.action.raw.clone()),
         StepKind::UploadArtifact(s) => Some(s.action.raw.clone()),
         StepKind::DownloadArtifact(s) => Some(s.action.raw.clone()),
         StepKind::Run(s) => Some(s.command.clone()),
@@ -211,6 +217,9 @@ pub fn canonical_step_label(step: &StepPlan) -> String {
         StepKind::SetupPython(p) => format!("Run {}", p.action.raw),
         StepKind::SetupNode(n) => format!("Run {}", n.action.raw),
         StepKind::SetupRust(r) => format!("Run {}", r.action.raw),
+        StepKind::SetupGo(g) => format!("Run {}", g.action.raw),
+        StepKind::SetupUv(u) => format!("Run {}", u.action.raw),
+        StepKind::InstallAction(i) => format!("Run {}", i.action.raw),
         StepKind::UploadArtifact(u) => format!("Run {}", u.action.raw),
         StepKind::DownloadArtifact(d) => format!("Run {}", d.action.raw),
         StepKind::Cache(action) => format!("Run {}", action.raw),
@@ -486,7 +495,12 @@ fn render_job(job: &JobPlan, ctx: &ExprContext) -> JobPlan {
     for step in &mut job.steps {
         if matches!(
             step.kind,
-            StepKind::SetupPython(_) | StepKind::SetupNode(_) | StepKind::SetupRust(_)
+            StepKind::SetupPython(_)
+                | StepKind::SetupNode(_)
+                | StepKind::SetupRust(_)
+                | StepKind::SetupGo(_)
+                | StepKind::SetupUv(_)
+                | StepKind::InstallAction(_)
         ) {
             each_text(&mut step.kind, &mut |text, _| *text = render(text, ctx));
         }

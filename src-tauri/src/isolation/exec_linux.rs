@@ -295,6 +295,9 @@ impl JobSession for LinuxJobSession {
             StepKind::SetupPython(_) => self.run_setup_python(remaining_timeout_secs),
             StepKind::SetupNode(_) => self.run_setup_node(),
             StepKind::SetupRust(spec) => self.run_setup_rust(spec),
+            StepKind::SetupGo(_) => runner_error("actions/setup-go is not yet implemented on Linux."),
+            StepKind::SetupUv(_) => runner_error("astral-sh/setup-uv is not yet implemented on Linux."),
+            StepKind::InstallAction(_) => runner_error("taiki-e/install-action is not yet implemented on Linux."),
             StepKind::UploadArtifact(spec) => upload_artifact(
                 self.artifacts_store.as_ref(),
                 &self.work_dir,
