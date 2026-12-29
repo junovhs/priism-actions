@@ -6,7 +6,7 @@ use crate::workflow::exec::{
 };
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(test)]
 use crate::workflow::snapshot::DEFAULT_WORKFLOW_PATH;
 use std::thread::{self, JoinHandle};
 
@@ -115,13 +115,15 @@ fn execute_workflow_request(
     })
 }
 
-/// The jobs this computer can finish: Windows jobs that wait for nothing else.
-#[cfg(windows)]
-fn windows_jobs(plan: &crate::workflow::WorkflowPlan) -> Vec<String> {
+/// The jobs this computer can finish: target-OS jobs that wait for nothing else.
+fn host_runnable_jobs(
+    plan: &crate::workflow::WorkflowPlan,
+    target_os: crate::workflow::HostOs,
+) -> Vec<String> {
     let mut jobs: Vec<&crate::workflow::JobPlan> = plan
         .jobs
         .iter()
-        .filter(|job| job.runner.host_os == crate::workflow::HostOs::Windows)
+        .filter(|job| job.runner.host_os == target_os)
         .collect();
     if let Some(moved) = plan.default_job_selection() {
         jobs.retain(|job| moved.contains(&job.id));
@@ -137,7 +139,6 @@ fn windows_jobs(plan: &crate::workflow::WorkflowPlan) -> Vec<String> {
 
 /// Whether a push of `event` starts this workflow. The files a push changed are not
 /// known here, so path filters are ignored: running too often is safer than not at all.
-#[cfg(windows)]
 fn starts_on_push(plan: &crate::workflow::WorkflowPlan, event: &WorkflowEvent) -> bool {
     use crate::workflow::{events, TriggerSpec};
     let mut plan = plan.clone();
@@ -153,15 +154,24 @@ fn starts_on_push(plan: &crate::workflow::WorkflowPlan, event: &WorkflowEvent) -
     )
 }
 
-/// Runs the Windows jobs of every workflow that a push to `branch` starts. A
-/// repository without any gets the source check, and the result says why.
-#[cfg(windows)]
-fn run_trusted_windows_archive(
+struct ArchiveAutoRunPolicy {
+    target_os: crate::workflow::HostOs,
+    host_label: &'static str, // "Linux" | "Windows"
+    allow_network_prep: bool, // false on Linux (offline-first), true on Windows (jailed internet)
+    allow_unsandboxed: bool,  // false for automatic runs
+}
+
+/// Runs the target-OS jobs of every workflow that a push to `branch` starts. A
+/// repository without any gets the fallback source check, and the result says why.
+fn run_trusted_archive_workflows(
     item: &Item,
     config: &Config,
     archive: &std::path::Path,
     branch: &str,
+    workflow_paths: &[String],
+    policy: ArchiveAutoRunPolicy,
     step_runner: &dyn StepRunner,
+    fallback_source_check: impl FnOnce(&std::path::Path) -> Result<(Stage, bool, String)>,
 ) -> Result<Run> {
     let event = WorkflowEvent {
         repository: item.repo.name.clone(),
@@ -171,7 +181,7 @@ fn run_trusted_windows_archive(
     };
     let mut notes = Vec::new();
     let mut runs = Vec::new();
-    for path in crate::workflow::snapshot::archive_workflow_paths(archive)? {
+    for path in workflow_paths {
         let req = SnapshotRequest::Archive {
             archive_path: archive.to_string_lossy().into_owned(),
             workflow_path: path.clone(),
@@ -183,9 +193,12 @@ fn run_trusted_windows_archive(
             notes.push(format!("{path}: a push to {branch} does not start it."));
             continue;
         }
-        let jobs = windows_jobs(&plan);
+        let jobs = host_runnable_jobs(&plan, policy.target_os);
         if !unreadable && jobs.is_empty() {
-            notes.push(format!("{path}: no job can run on Windows by itself."));
+            notes.push(format!(
+                "{path}: no job can run on {} by itself.",
+                policy.host_label
+            ));
             continue;
         }
         let run = execute_workflow_request(
@@ -197,10 +210,8 @@ fn run_trusted_windows_archive(
                 .limits
                 .clone()
                 .unwrap_or_else(ResourceLimits::workflow_default),
-            // Nobody is watching these jobs, so they always run in the jail. They get
-            // the internet because most of them download their packages.
-            true,
-            false,
+            policy.allow_network_prep,
+            policy.allow_unsandboxed,
             Some(jobs),
             crate::workflow::browser::BrowserProfileConfig::default(),
             None,
@@ -208,20 +219,16 @@ fn run_trusted_windows_archive(
             Some(&event),
             step_runner,
         )?;
-        runs.push((path, run));
+        runs.push((path.clone(), run));
     }
     if runs.is_empty() {
         if notes.is_empty() {
             notes.push("No workflows in this commit.".to_owned());
         }
-        let checked = crate::source::check(fs::File::open(archive).map_err(err)?);
-        let (passed, log) = match checked {
-            Ok(log) => (true, log),
-            Err(log) => (false, log),
-        };
+        let (stage, passed, log) = fallback_source_check(archive)?;
         return Ok(Run {
             sha: item.repo.sha.clone(),
-            stage: Stage::Source,
+            stage,
             passed,
             log: format!("{}\n{log}", notes.join("\n")),
             workflow: None,
@@ -238,8 +245,44 @@ fn run_trusted_windows_archive(
     Ok(run)
 }
 
-/// Several workflows of one commit as one result. It passes only if all of them did.
+/// Runs the Windows jobs of every workflow that a push to `branch` starts. A
+/// repository without any gets the source check, and the result says why.
 #[cfg(windows)]
+fn run_trusted_windows_archive(
+    item: &Item,
+    config: &Config,
+    archive: &std::path::Path,
+    branch: &str,
+    step_runner: &dyn StepRunner,
+) -> Result<Run> {
+    let workflow_paths = crate::workflow::snapshot::archive_workflow_paths(archive)?;
+    run_trusted_archive_workflows(
+        item,
+        config,
+        archive,
+        branch,
+        &workflow_paths,
+        ArchiveAutoRunPolicy {
+            target_os: crate::workflow::HostOs::Windows,
+            host_label: "Windows",
+            // Nobody is watching these jobs, so they always run in the jail. They get
+            // the internet because most of them download their packages.
+            allow_network_prep: true,
+            allow_unsandboxed: false,
+        },
+        step_runner,
+        |archive| {
+            let checked = crate::source::check(fs::File::open(archive).map_err(err)?);
+            let (passed, log) = match checked {
+                Ok(log) => (true, log),
+                Err(log) => (false, log),
+            };
+            Ok((Stage::Source, passed, log))
+        },
+    )
+}
+
+/// Several workflows of one commit as one result. It passes only if all of them did.
 fn join_runs(mut runs: Vec<(String, Run)>) -> Run {
     if runs.len() == 1 {
         return runs.remove(0).1;
@@ -282,43 +325,78 @@ fn join_runs(mut runs: Vec<(String, Run)>) -> Run {
     whole.expect("at least one workflow ran")
 }
 
-#[cfg(target_os = "linux")]
-fn inspect_tarball_entries(archive: &std::path::Path) -> Result<(bool, bool)> {
-    use std::io::Read;
-    let file = fs::File::open(archive).map_err(err)?;
-    let max_bytes = crate::workflow::snapshot::MAX_ARCHIVE_EXPANDED_BYTES;
-    let gz = flate2::read::GzDecoder::new(file).take(max_bytes);
-    let mut tar = tar::Archive::new(gz);
-    let mut has_script = false;
-    let mut has_ci_yml = false;
-    for entry in tar.entries().map_err(err)? {
-        let entry = entry.map_err(err)?;
-        let path = entry.path().map_err(err)?;
-        let mut components = path.components();
-        let _top = components.next();
-        let rel = components.as_path();
-        if rel == std::path::Path::new("priism-actions.sh") {
-            has_script = true;
-            break;
-        }
-        if rel == std::path::Path::new(DEFAULT_WORKFLOW_PATH) {
-            has_ci_yml = true;
-        }
-    }
-    let mut stream = tar.into_inner();
-    if !has_script {
-        std::io::copy(&mut stream, &mut std::io::sink()).map_err(err)?;
-    }
-    if stream.limit() == 0 {
-        return Err(format!(
-            "Archive reaches the {max_bytes} byte expanded size limit."
-        ));
-    }
-    Ok((has_script, has_ci_yml))
+#[cfg(any(target_os = "linux", windows))]
+fn download_repo_archive(repo: &str, sha: &str, dest: &std::path::Path) -> Result<()> {
+    let file = fs::File::create(dest).map_err(err)?;
+    github::download(
+        &[&format!("repos/{repo}/tarball/{sha}")],
+        90,
+        128 << 20,
+        file,
+    )?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn fetch_default_branch(repo: &str) -> Result<String> {
+    let about = github::api(&[&format!("repos/{repo}")], 30)?;
+    let about: serde_json::Value = serde_json::from_slice(&about).map_err(|e| e.to_string())?;
+    about["default_branch"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "GitHub did not name the default branch".into())
 }
 
 #[cfg(target_os = "linux")]
-fn run_trusted_linux_tarball(
+fn run_trusted_linux_archive_with(
+    item: &Item,
+    config: &Config,
+    archive: &std::path::Path,
+    default_branch: impl FnOnce(&str) -> Result<String>,
+    sandbox_fn: impl FnOnce(&std::path::Path, usize, bool) -> Result<(Stage, bool, String)>,
+    step_runner: &dyn StepRunner,
+) -> Result<Run> {
+    let inspection = crate::workflow::snapshot::inspect_archive(archive)?;
+    if inspection.has_priism_script {
+        let (stage, passed, log) = sandbox_fn(archive, config.level, true)?;
+        return Ok(Run {
+            sha: item.repo.sha.clone(),
+            stage,
+            passed,
+            log,
+            workflow: None,
+        });
+    }
+    if inspection.workflow_paths.is_empty() {
+        let (stage, passed, log) = sandbox_fn(archive, config.level, false)?;
+        return Ok(Run {
+            sha: item.repo.sha.clone(),
+            stage,
+            passed,
+            log: format!("No workflows in this commit.\n{log}"),
+            workflow: None,
+        });
+    }
+    let branch = default_branch(&item.repo.name)?;
+    run_trusted_archive_workflows(
+        item,
+        config,
+        archive,
+        &branch,
+        &inspection.workflow_paths,
+        ArchiveAutoRunPolicy {
+            target_os: crate::workflow::HostOs::Linux,
+            host_label: "Linux",
+            allow_network_prep: false,
+            allow_unsandboxed: false,
+        },
+        step_runner,
+        |a| sandbox_fn(a, config.level, false),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_trusted_linux_archive(
     item: &Item,
     config: &Config,
     step_runner: &dyn StepRunner,
@@ -332,48 +410,13 @@ fn run_trusted_linux_tarball(
     }
     let tmp = tempfile::tempdir().map_err(err)?;
     let archive = tmp.path().join("source.tar.gz");
-    let file = fs::File::create(&archive).map_err(err)?;
-    github::download(
-        &[&format!(
-            "repos/{}/tarball/{}",
-            item.repo.name, item.repo.sha
-        )],
-        90,
-        128 << 20,
-        file,
-    )?;
-    let (has_script, has_ci_yml) = inspect_tarball_entries(&archive)?;
-    if has_script || !has_ci_yml {
-        let (stage, passed, log) = sandbox(&archive, config.level, true)?;
-        return Ok(Run {
-            sha: item.repo.sha.clone(),
-            stage,
-            passed,
-            log,
-            workflow: None,
-        });
-    }
-    let req = SnapshotRequest::Archive {
-        archive_path: archive.to_string_lossy().into_owned(),
-        workflow_path: DEFAULT_WORKFLOW_PATH.to_owned(),
-    };
-    let limits = config
-        .limits
-        .clone()
-        .unwrap_or_else(ResourceLimits::workflow_default);
-    execute_workflow_request(
-        &req,
-        &item.repo.name,
-        &item.repo.sha,
-        root().join("workflow-cache"),
-        limits,
-        false,
-        false,
-        None,
-        crate::workflow::browser::BrowserProfileConfig::default(),
-        None,
-        crate::isolation::hosts::HostRegistry::default(),
-        None,
+    download_repo_archive(&item.repo.name, &item.repo.sha, &archive)?;
+    run_trusted_linux_archive_with(
+        item,
+        config,
+        &archive,
+        fetch_default_branch,
+        sandbox,
         step_runner,
     )
 }
@@ -447,27 +490,15 @@ fn execute_item_with_runner(
     let guest = (item.manual == "windows").then(windows);
     #[cfg(target_os = "linux")]
     if script && guest.is_none() {
-        return run_trusted_linux_tarball(&item, &config, step_runner);
+        return run_trusted_linux_archive(&item, &config, step_runner);
     }
     #[cfg(windows)]
     if script {
         let tmp = tempfile::tempdir().map_err(err)?;
         let archive = tmp.path().join("source.tar.gz");
-        github::download(
-            &[&format!(
-                "repos/{}/tarball/{}",
-                item.repo.name, item.repo.sha
-            )],
-            90,
-            128 << 20,
-            fs::File::create(&archive).map_err(err)?,
-        )?;
-        let about = github::api(&[&format!("repos/{}", item.repo.name)], 30)?;
-        let about: serde_json::Value = serde_json::from_slice(&about).map_err(|e| e.to_string())?;
-        let branch = about["default_branch"]
-            .as_str()
-            .ok_or("GitHub did not name the default branch")?;
-        return run_trusted_windows_archive(&item, &config, &archive, branch, step_runner);
+        download_repo_archive(&item.repo.name, &item.repo.sha, &archive)?;
+        let branch = fetch_default_branch(&item.repo.name)?;
+        return run_trusted_windows_archive(&item, &config, &archive, &branch, step_runner);
     }
     let _ = step_runner;
     run_at(&item.repo.name, &item.repo.sha, config.level, script, guest)
@@ -905,41 +936,230 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn tarball_inspection_preserves_priism_actions_sh_precedence() {
-        fn make_tar_gz(entries: &[(&str, &str)]) -> tempfile::NamedTempFile {
-            let file = tempfile::NamedTempFile::new().unwrap();
-            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
-            let mut builder = tar::Builder::new(enc);
-            for (path, content) in entries {
+    fn linux_archive_auto_run_parity_and_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let state_dir = tempfile::tempdir().unwrap();
+        let _env = EnvGuard::set(state_dir.path());
+        let archive = state_dir.path().join("source.tar.gz");
+
+        let pack = |entries: &[(&str, &str)]| {
+            let gz = flate2::write::GzEncoder::new(
+                fs::File::create(&archive).unwrap(),
+                flate2::Compression::fast(),
+            );
+            let mut tar = tar::Builder::new(gz);
+            for (path, data) in entries {
                 let mut header = tar::Header::new_gnu();
-                header.set_size(content.len() as u64);
+                header.set_size(data.len() as u64);
                 header.set_mode(0o644);
                 header.set_cksum();
-                builder
-                    .append_data(&mut header, path, content.as_bytes())
-                    .unwrap();
+                tar.append_data(&mut header, path, data.as_bytes()).unwrap();
             }
-            let enc = builder.into_inner().unwrap();
-            enc.finish().unwrap()
+            tar.into_inner().unwrap().finish().unwrap();
+        };
+
+        struct RecordingRunner {
+            steps: Arc<std::sync::Mutex<Vec<(String, String, String, bool, bool)>>>,
+            fail_job: Option<&'static str>,
+        }
+        struct RecordingSession {
+            job_id: String,
+            ref_name: String,
+            ref_short: String,
+            allow_network_prep: bool,
+            allow_unsandboxed: bool,
+            steps: Arc<std::sync::Mutex<Vec<(String, String, String, bool, bool)>>>,
+            should_fail: bool,
+        }
+        impl JobSession for RecordingSession {
+            fn resolved_tools(&self) -> Vec<ResolvedToolSummary> {
+                Vec::new()
+            }
+            fn run_step(
+                &mut self,
+                _job: &JobPlan,
+                _step: &StepPlan,
+                _remaining_timeout_secs: u64,
+            ) -> StepOutcome {
+                self.steps.lock().unwrap().push((
+                    self.job_id.clone(),
+                    self.ref_name.clone(),
+                    self.ref_short.clone(),
+                    self.allow_network_prep,
+                    self.allow_unsandboxed,
+                ));
+                if self.should_fail {
+                    StepOutcome {
+                        status: StepStatus::Failed,
+                        exit_code: Some(1),
+                        failure_kind: Some(crate::workflow::exec::FailureKind::Project),
+                        elapsed_ms: 1,
+                        output: "boom".into(),
+                        truncated: false,
+                    }
+                } else {
+                    StepOutcome {
+                        status: StepStatus::Passed,
+                        exit_code: Some(0),
+                        failure_kind: None,
+                        elapsed_ms: 1,
+                        output: "ok".into(),
+                        truncated: false,
+                    }
+                }
+            }
+        }
+        impl StepRunner for RecordingRunner {
+            fn open_job(
+                &self,
+                _plan: &WorkflowPlan,
+                job: &JobPlan,
+                _req: &SnapshotRequest,
+                _scope: &str,
+                _effective_limits: &ResourceLimits,
+                options: &ExecOptions,
+            ) -> std::result::Result<Box<dyn JobSession>, String> {
+                let ref_name = job
+                    .env
+                    .get("PRIISM_TEST_REF")
+                    .cloned()
+                    .unwrap_or_default();
+                let ref_short = job
+                    .env
+                    .get("PRIISM_TEST_REF_NAME")
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Box::new(RecordingSession {
+                    job_id: job.id.clone(),
+                    ref_name,
+                    ref_short,
+                    allow_network_prep: options.allow_network_prep,
+                    allow_unsandboxed: options.allow_unsandboxed,
+                    steps: Arc::clone(&self.steps),
+                    should_fail: self.fail_job == Some(job.id.as_str()),
+                }))
+            }
         }
 
-        let both = make_tar_gz(&[
-            ("o-r-1/priism-actions.sh", "#!/bin/sh\necho hi\n"),
-            ("o-r-1/.github/workflows/ci.yml", "name: CI\n"),
+        let item = Item {
+            repo: Repo {
+                name: "o/r".into(),
+                sha: "a".repeat(40),
+                ..Repo::default()
+            },
+            ..Item::default()
+        };
+        let config = Config::default();
+
+        // 1. priism-actions.sh takes precedence over .github/workflows/* and skips default_branch lookup.
+        pack(&[
+            ("o-r-abc/priism-actions.sh", "#!/bin/sh\necho hi\n"),
+            (
+                "o-r-abc/.github/workflows/ci.yml",
+                "on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n",
+            ),
         ]);
-        assert!(inspect_tarball_entries(both.path()).unwrap().0);
+        let branch_called = std::cell::Cell::new(false);
+        let script_called = std::cell::Cell::new(None);
+        let runner = RecordingRunner {
+            steps: Arc::default(),
+            fail_job: None,
+        };
+        let run = run_trusted_linux_archive_with(
+            &item,
+            &config,
+            &archive,
+            |_repo| {
+                branch_called.set(true);
+                Ok("main".into())
+            },
+            |_arch, _level, use_script| {
+                script_called.set(Some(use_script));
+                Ok((Stage::Script, true, "script ran".into()))
+            },
+            &runner,
+        )
+        .unwrap();
+        assert!(run.passed);
+        assert_eq!(run.stage, Stage::Script);
+        assert!(!branch_called.get(), "default_branch must not be called when priism-actions.sh exists");
+        assert_eq!(script_called.get(), Some(true));
+        assert!(runner.steps.lock().unwrap().is_empty());
 
-        let wf_only = make_tar_gz(&[("o-r-1/.github/workflows/ci.yml", "name: CI\n")]);
-        assert_eq!(
-            inspect_tarball_entries(wf_only.path()).unwrap(),
-            (false, true)
-        );
+        // 2. Multi-workflow archive: push-matching check.yml (Linux + Windows + needs:win Linux job),
+        //    non-push manual.yml, Windows-only win.yml, and a second passing workflow extra.yaml.
+        let check_yml = "on:\n  push:\n    branches: [trunk]\n    paths: [src/**]\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    env:\n      PRIISM_TEST_REF: ${{ github.ref }}\n      PRIISM_TEST_REF_NAME: ${{ github.ref_name }}\n    steps:\n      - run: echo lin\n  win:\n    runs-on: windows-latest\n    steps:\n      - run: echo win\n  after:\n    needs: win\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo after\n";
+        let extra_yaml = "on:\n  push:\n    branches: [trunk]\njobs:\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo lint\n";
+        let manual_yml = "on: workflow_dispatch\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo manual\n";
+        let win_yml = "on: push\njobs:\n  win:\n    runs-on: windows-latest\n    steps:\n      - run: echo win-only\n";
+        pack(&[
+            ("o-r-abc/.github/workflows/check.yml", check_yml),
+            ("o-r-abc/.github/workflows/extra.yaml", extra_yaml),
+            ("o-r-abc/.github/workflows/manual.yml", manual_yml),
+            ("o-r-abc/.github/workflows/win.yml", win_yml),
+        ]);
+        let steps = Arc::default();
+        let runner = RecordingRunner {
+            steps: Arc::clone(&steps),
+            fail_job: Some("lint"),
+        };
+        let run = run_trusted_linux_archive_with(
+            &item,
+            &config,
+            &archive,
+            |_repo| Ok("trunk".into()),
+            |_arch, _level, _use_script| unreachable!("should run workflows"),
+            &runner,
+        )
+        .unwrap();
+        assert!(!run.passed, "failing extra.yaml must fail merged run");
+        assert_eq!(run.stage, Stage::Workflow);
+        assert!(run.log.contains("manual.yml: a push to trunk does not start it."), "{}", run.log);
+        assert!(run.log.contains("win.yml: no job can run on Linux by itself."), "{}", run.log);
+        assert!(run.log.contains("Not run here:"), "{}", run.log);
+        let recorded = steps.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "only lin and lint should execute: {recorded:?}");
+        let lin = recorded.iter().find(|r| r.0 == "lin").unwrap();
+        assert_eq!(lin.1, "refs/heads/trunk");
+        assert_eq!(lin.2, "trunk");
+        assert!(!lin.3, "Linux auto-run must have allow_network_prep=false");
+        assert!(!lin.4, "Linux auto-run must have allow_unsandboxed=false");
+        use crate::workflow::exec::JobStatus::{Failed, Passed, Skipped};
+        let jobs = &run.workflow.as_ref().unwrap().jobs;
+        let status = |id: &str| jobs.iter().find(|j| j.job_id == id).unwrap().status;
+        assert_eq!(status("check.yml: lin"), Passed);
+        assert_eq!(status("check.yml: win"), Skipped);
+        assert_eq!(status("check.yml: after"), Skipped);
+        assert_eq!(status("extra.yaml: lint"), Failed);
 
-        let neither = make_tar_gz(&[("o-r-1/README.md", "hi\n")]);
-        assert_eq!(
-            inspect_tarball_entries(neither.path()).unwrap(),
-            (false, false)
-        );
+        // 3. Archive with only non-Linux and non-push workflows falls back to Stage::Source with skip notes.
+        pack(&[
+            ("o-r-abc/.github/workflows/manual.yml", manual_yml),
+            ("o-r-abc/.github/workflows/win.yml", win_yml),
+        ]);
+        let runner = RecordingRunner {
+            steps: Arc::default(),
+            fail_job: None,
+        };
+        let fallback_script_flag = std::cell::Cell::new(None);
+        let run = run_trusted_linux_archive_with(
+            &item,
+            &config,
+            &archive,
+            |_repo| Ok("main".into()),
+            |_arch, _level, use_script| {
+                fallback_script_flag.set(Some(use_script));
+                Ok((Stage::Source, true, "source ok".into()))
+            },
+            &runner,
+        )
+        .unwrap();
+        assert!(run.passed);
+        assert_eq!(run.stage, Stage::Source);
+        assert_eq!(fallback_script_flag.get(), Some(false));
+        assert!(run.log.contains("manual.yml: a push to main does not start it."), "{}", run.log);
+        assert!(run.log.contains("win.yml: no job can run on Linux by itself."), "{}", run.log);
+        assert!(run.log.contains("source ok"), "{}", run.log);
     }
 
     #[cfg(windows)]
