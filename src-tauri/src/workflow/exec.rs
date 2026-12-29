@@ -5,9 +5,11 @@ use crate::isolation::hosts::{HostDispatch, HostRegistry};
 use crate::workflow::artifacts::ArtifactRecord;
 use crate::workflow::browser::BrowserProfileConfig;
 use crate::workflow::events::{topo_sort_jobs, EventKind, JobDecision, WorkflowEvent};
-use crate::workflow::expr::{parse_condition_expr, ExprContext};
+use crate::workflow::expr::{parse_condition_expr, ExprContext, StepState, Template};
 use crate::workflow::limits::ResourceLimits;
+use crate::workflow::matrix::{each_text, tool_setups};
 use crate::workflow::snapshot::SnapshotRequest;
+use crate::workflow::step_files::StepUpdates;
 use crate::workflow::toolchain::ToolKind;
 use crate::workflow::{HostOs, JobPlan, StepKind, StepPlan, WorkflowPlan, WorkflowSource};
 use serde::{Deserialize, Serialize};
@@ -77,6 +79,9 @@ pub struct JobRunResult {
     #[serde(default)]
     pub artifacts: Vec<ArtifactRecord>,
     pub steps: Vec<StepRunResult>,
+    /// Values the job passed on to the jobs that need it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,12 +129,22 @@ pub trait JobSession {
         Vec::new()
     }
 
+    /// The checked-out project and the job's temporary folder, as its steps see them.
+    fn folders(&self) -> (String, String) {
+        Default::default()
+    }
+
     fn run_step(
         &mut self,
         job: &JobPlan,
         step: &StepPlan,
         remaining_timeout_secs: u64,
     ) -> StepOutcome;
+
+    /// What the last step handed on. An error is a mistake in the step's own files.
+    fn step_updates(&mut self) -> Result<StepUpdates, String> {
+        Ok(StepUpdates::default())
+    }
 }
 
 pub trait StepRunner {
@@ -153,6 +168,7 @@ pub fn step_kind_label(kind: &StepKind) -> &'static str {
         StepKind::UploadArtifact(_) => "upload_artifact",
         StepKind::DownloadArtifact(_) => "download_artifact",
         StepKind::Run(_) => "run",
+        StepKind::Cache(_) => "cache",
         StepKind::UnsupportedAction { .. } => "unsupported_action",
     }
 }
@@ -166,6 +182,7 @@ pub fn step_command_value(kind: &StepKind) -> Option<String> {
         StepKind::UploadArtifact(s) => Some(s.action.raw.clone()),
         StepKind::DownloadArtifact(s) => Some(s.action.raw.clone()),
         StepKind::Run(s) => Some(s.command.clone()),
+        StepKind::Cache(action) => Some(action.raw.clone()),
         StepKind::UnsupportedAction { uses, .. } => Some(uses.clone()),
     }
 }
@@ -196,6 +213,7 @@ pub fn canonical_step_label(step: &StepPlan) -> String {
         StepKind::SetupRust(r) => format!("Run {}", r.action.raw),
         StepKind::UploadArtifact(u) => format!("Run {}", u.action.raw),
         StepKind::DownloadArtifact(d) => format!("Run {}", d.action.raw),
+        StepKind::Cache(action) => format!("Run {}", action.raw),
         StepKind::UnsupportedAction { uses, .. } => format!("Run {uses}"),
     }
 }
@@ -265,6 +283,7 @@ fn make_skipped_job(job: &JobPlan) -> JobRunResult {
     JobRunResult {
         job_id: job.id.clone(),
         job_name: job.name.clone(),
+        outputs: BTreeMap::new(),
         status: JobStatus::Skipped,
         failure_kind: None,
         elapsed_ms: 0,
@@ -312,9 +331,8 @@ fn build_expr_context(
     plan: &WorkflowPlan,
     job: &JobPlan,
     event: &WorkflowEvent,
-    needs_results: &BTreeMap<String, String>,
+    needs: &Needs,
     job_status: &str,
-    step_env: Option<&BTreeMap<String, String>>,
 ) -> ExprContext {
     let mut ctx = ExprContext::new();
     ctx.runner_os = runner_os_str(job.runner.host_os).to_owned();
@@ -353,24 +371,141 @@ fn build_expr_context(
     for (k, v) in &event.inputs {
         ctx.set_input(k, v);
     }
-    for dep_id in &job.needs {
-        if let Some(result) = needs_results.get(dep_id) {
-            ctx.set_need_result(dep_id, result);
-        }
+    ctx.set_github(
+        "repository_owner",
+        event.repository.split('/').next().unwrap_or(""),
+    );
+    ctx.set_github("triggering_actor", event.actor.as_deref().unwrap_or(""));
+    ctx.set_github("job", job.template_job_id.as_deref().unwrap_or(&job.id));
+    ctx.set_github("server_url", "https://github.com");
+    ctx.set_github("api_url", "https://api.github.com");
+    ctx.set_github("graphql_url", "https://api.github.com/graphql");
+    // There is no shared counter here, so the time gives numbers that only go up.
+    ctx.set_github("run_id", needs.run_id.to_string());
+    ctx.set_github("run_number", needs.run_id.to_string());
+    ctx.set_github("run_attempt", "1");
+    ctx.matrix = job.matrix_values.clone();
+    ctx.runner_arch = match std::env::consts::ARCH {
+        "x86_64" => "X64",
+        "aarch64" => "ARM64",
+        "x86" => "X86",
+        other => other,
     }
-    for (k, v) in &plan.env {
-        ctx.set_env(k, v);
-    }
-    for (k, v) in &job.env {
-        ctx.set_env(k, v);
-    }
-    if let Some(env) = step_env {
-        for (k, v) in env {
-            ctx.set_env(k, v);
-        }
-    }
+    .to_owned();
 
+    for dep_id in &job.needs {
+        let Some(result) = needs.results.get(dep_id) else {
+            continue;
+        };
+        // A workflow names a matrix job once, so its runs share one entry. The worst
+        // result counts, and a later run's outputs replace an earlier one's.
+        let name = plan
+            .jobs
+            .iter()
+            .find(|j| j.id == *dep_id)
+            .and_then(|j| j.template_job_id.as_ref())
+            .unwrap_or(dep_id)
+            .to_ascii_lowercase();
+        let rank = |r: &str| {
+            ["success", "skipped", "cancelled", "failure"]
+                .iter()
+                .position(|x| *x == r)
+        };
+        let worse = ctx
+            .needs_results
+            .get(&name)
+            .is_none_or(|r| rank(r) < rank(result));
+        if worse {
+            ctx.set_need_result(&name, result);
+        }
+        if let Some(outputs) = needs.outputs.get(dep_id) {
+            let filled = outputs.iter().filter(|(_, v)| !v.is_empty());
+            ctx.needs_outputs
+                .entry(name)
+                .or_default()
+                .extend(filled.map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+    let env = render_env(&plan.env, &ctx);
+    set_env(&mut ctx, &env);
+    let env = render_env(&job.env, &ctx);
+    set_env(&mut ctx, &env);
     ctx
+}
+
+/// What the jobs before this one ended with.
+#[derive(Default)]
+struct Needs {
+    run_id: u64,
+    results: BTreeMap<String, String>,
+    outputs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn set_env(ctx: &mut ExprContext, env: &BTreeMap<String, String>) {
+    for (k, v) in env {
+        ctx.set_env(k, v);
+    }
+}
+
+/// Planning refused anything that cannot be read, so what is left always fills in.
+fn render(text: &str, ctx: &ExprContext) -> String {
+    if !text.contains("${{") {
+        return text.to_owned();
+    }
+    Template::parse(text).map_or_else(|_| text.to_owned(), |t| t.render(ctx))
+}
+
+fn render_env(env: &BTreeMap<String, String>, ctx: &ExprContext) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(k, v)| (k.clone(), render(v, ctx)))
+        .collect()
+}
+
+fn render_step(step: &StepPlan, ctx: &ExprContext) -> Result<StepPlan, String> {
+    let mut step = step.clone();
+    step.name = step.name.map(|name| render(&name, ctx));
+    let mut problem = None;
+    each_text(&mut step.kind, &mut |text, is_command| {
+        if is_command && text.contains("${{") {
+            match Template::parse(text).and_then(|t| t.render_command(ctx)) {
+                Ok(command) => *text = command,
+                Err(err) => problem = Some(err),
+            }
+        } else {
+            *text = render(text, ctx);
+        }
+    });
+    problem.map_or(Ok(step), Err)
+}
+
+/// Fills in what must be known before the job's first step: its tools and variables.
+fn render_job(job: &JobPlan, ctx: &ExprContext) -> JobPlan {
+    let mut job = job.clone();
+    job.name = job.name.map(|name| render(&name, ctx));
+    job.env = render_env(&job.env, ctx);
+    for step in &mut job.steps {
+        if matches!(
+            step.kind,
+            StepKind::SetupPython(_) | StepKind::SetupNode(_) | StepKind::SetupRust(_)
+        ) {
+            each_text(&mut step.kind, &mut |text, _| *text = render(text, ctx));
+        }
+    }
+    job.tool_setups = tool_setups(&job.steps);
+    job
+}
+
+/// The variables GitHub gives every step. The session adds the folders.
+fn github_env(ctx: &ExprContext) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = ctx
+        .github
+        .iter()
+        .filter(|(k, _)| *k != "workspace")
+        .map(|(k, v)| (format!("GITHUB_{}", k.to_ascii_uppercase()), v.clone()))
+        .collect();
+    env.insert("GITHUB_ACTIONS".to_owned(), "true".to_owned());
+    env.insert("RUNNER_ARCH".to_owned(), ctx.runner_arch.clone());
+    env
 }
 
 fn job_implicit_status(job: &JobPlan, needs_results: &BTreeMap<String, String>) -> &'static str {
@@ -398,10 +533,10 @@ fn evaluate_job_condition(
     plan: &WorkflowPlan,
     job: &JobPlan,
     event: &WorkflowEvent,
-    needs_results: &BTreeMap<String, String>,
+    needs: &Needs,
 ) -> (bool, String) {
-    let status = job_implicit_status(job, needs_results);
-    let ctx = build_expr_context(plan, job, event, needs_results, status, None);
+    let status = job_implicit_status(job, &needs.results);
+    let ctx = build_expr_context(plan, job, event, needs, status);
 
     if let Some(cond_raw) = job.condition.as_deref() {
         match parse_condition_expr(cond_raw) {
@@ -452,12 +587,21 @@ pub fn evaluate_event_job_decisions(
         }
     };
 
-    let mut needs_results: BTreeMap<String, String> = BTreeMap::new();
+    let mut needs = Needs::default();
     let mut decisions = Vec::with_capacity(plan.jobs.len());
     for idx in order {
         let job = &plan.jobs[idx];
-        let (will_run, reason) = evaluate_job_condition(plan, job, event, &needs_results);
-        needs_results.insert(
+        let (mut will_run, mut reason) = evaluate_job_condition(plan, job, event, &needs);
+        let depends_on_outputs = job
+            .condition
+            .as_deref()
+            .and_then(|c| parse_condition_expr(c).ok())
+            .is_some_and(|c| c.uses_job_outputs());
+        if !will_run && depends_on_outputs {
+            will_run = true;
+            reason = "decided by an earlier job as the workflow runs".to_owned();
+        }
+        needs.results.insert(
             job.id.clone(),
             if will_run { "success" } else { "skipped" }.to_owned(),
         );
@@ -501,6 +645,7 @@ fn make_job_runner_error(
     JobRunResult {
         job_id: job.id.clone(),
         job_name: job.name.clone(),
+        outputs: BTreeMap::new(),
         status: JobStatus::RunnerError,
         failure_kind: Some(FailureKind::Runner),
         elapsed_ms,
@@ -600,6 +745,7 @@ fn validate_selected_jobs<'a>(
         results.push(JobRunResult {
             job_id: unknown_id.to_owned(),
             job_name: None,
+            outputs: BTreeMap::new(),
             status: JobStatus::RunnerError,
             failure_kind: Some(FailureKind::Runner),
             elapsed_ms: 0,
@@ -680,13 +826,18 @@ pub fn execute_workflow_plan_for_event(
 
     match topo_sort_jobs(&plan.jobs) {
         Ok(order) => {
-            let mut needs_results: BTreeMap<String, String> = BTreeMap::new();
+            let mut needs = Needs {
+                run_id: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                ..Needs::default()
+            };
             let mut failed_matrix_groups: BTreeSet<String> = BTreeSet::new();
             for idx in order {
                 let job = &plan.jobs[idx];
                 if let Some(selected) = selected_set.as_ref() {
                     if !selected.contains(job.id.as_str()) {
-                        needs_results.insert(job.id.clone(), "skipped".to_owned());
+                        needs.results.insert(job.id.clone(), "skipped".to_owned());
                         job_results.push(make_skipped_job(job));
                         continue;
                     }
@@ -695,13 +846,13 @@ pub fn execute_workflow_plan_for_event(
                 if fail_fast {
                     if let Some(ref template_id) = job.template_job_id {
                         if failed_matrix_groups.contains(template_id) {
-                            needs_results.insert(job.id.clone(), "skipped".to_owned());
+                            needs.results.insert(job.id.clone(), "skipped".to_owned());
                             job_results.push(make_skipped_job(job));
                             continue;
                         }
                     }
                 }
-                let (will_run, _reason) = evaluate_job_condition(plan, job, event, &needs_results);
+                let (will_run, _reason) = evaluate_job_condition(plan, job, event, &needs);
                 let job_result = if will_run {
                     execute_single_job(
                         plan,
@@ -709,7 +860,7 @@ pub fn execute_workflow_plan_for_event(
                         req,
                         scope,
                         event,
-                        &needs_results,
+                        &needs,
                         &effective_options,
                         runner,
                     )
@@ -727,10 +878,13 @@ pub fn execute_workflow_plan_for_event(
                     }
                 }
                 workflow_artifacts.extend(job_result.artifacts.iter().cloned());
-                needs_results.insert(
+                needs.results.insert(
                     job.id.clone(),
                     job_status_to_result(job_result.status).to_owned(),
                 );
+                needs
+                    .outputs
+                    .insert(job.id.clone(), job_result.outputs.clone());
                 job_results.push(job_result);
             }
         }
@@ -782,7 +936,7 @@ fn execute_single_job(
     req: &SnapshotRequest,
     scope: &str,
     event: &WorkflowEvent,
-    needs_results: &BTreeMap<String, String>,
+    needs: &Needs,
     options: &ExecOptions,
     runner: &dyn StepRunner,
 ) -> JobRunResult {
@@ -837,11 +991,20 @@ fn execute_single_job(
         }
     }
 
-    let mut session = match runner.open_job(plan, job, req, scope, &effective_limits, options) {
+    let written = job;
+    let mut ctx = build_expr_context(plan, job, event, needs, "success");
+    let ready = render_job(job, &ctx);
+    let mut plan = plan.clone();
+    if let Some(slot) = plan.jobs.iter_mut().find(|j| j.id == ready.id) {
+        *slot = ready.clone();
+    }
+    let mut job = ready;
+
+    let mut session = match runner.open_job(&plan, &job, req, scope, &effective_limits, options) {
         Ok(s) => s,
         Err(err) => {
             return make_job_runner_error(
-                job,
+                &job,
                 job_start.elapsed().as_millis() as u64,
                 err,
                 Vec::new(),
@@ -855,22 +1018,32 @@ fn execute_single_job(
     let mut failed = false;
     let mut timed_out = false;
 
-    for step in &job.steps {
+    let (workspace, temp) = session.folders();
+    ctx.set_github("workspace", workspace);
+    ctx.runner_temp = temp;
+    // Again, now that the job's folders are known.
+    job.env = render_env(&written.env, &ctx);
+    let github_env = github_env(&ctx);
+    let plain_steps = job.steps.clone();
+
+    for step in &plain_steps {
         if timed_out {
             steps.push(make_skipped_step(step));
             continue;
         }
 
         let current_status = if failed { "failure" } else { "success" };
+        ctx.job_status = current_status.to_owned();
+        ctx.env.clear();
+        set_env(&mut ctx, &job.env);
+        let mut env = job.env.clone();
+        for name in &step.own_env {
+            if let Some(value) = step.env.get(name) {
+                env.insert(name.clone(), render(value, &ctx));
+            }
+        }
+        set_env(&mut ctx, &env);
         let should_run = if let Some(cond_raw) = step.condition.as_deref() {
-            let ctx = build_expr_context(
-                plan,
-                job,
-                event,
-                needs_results,
-                current_status,
-                Some(&step.env),
-            );
             match parse_condition_expr(cond_raw) {
                 Ok(expr) => expr.evaluate(&ctx),
                 Err(_) => false,
@@ -880,6 +1053,7 @@ fn execute_single_job(
         };
 
         if !should_run {
+            remember_step(&mut ctx, step, "skipped", "skipped", BTreeMap::new());
             steps.push(make_skipped_step(step));
             continue;
         }
@@ -915,7 +1089,61 @@ fn execute_single_job(
         }
 
         let remaining_timeout_secs = effective_limits.timeout_secs.saturating_sub(elapsed_secs);
-        let outcome = session.run_step(job, step, remaining_timeout_secs);
+        let rendered = render_step(step, &ctx);
+        let mut ready = rendered.as_ref().unwrap_or(step).clone();
+        ready.env = env;
+        ready.env.extend(github_env.clone());
+        let step = &ready;
+        let mut updates = StepUpdates::default();
+        let mut outcome = match (&rendered, &step.kind) {
+            (Err(problem), _) => StepOutcome {
+                status: StepStatus::RunnerError,
+                exit_code: None,
+                failure_kind: Some(FailureKind::Runner),
+                elapsed_ms: 0,
+                output: problem.clone(),
+                truncated: false,
+            },
+            (_, StepKind::Cache(_)) => StepOutcome {
+                status: StepStatus::Passed,
+                exit_code: Some(0),
+                failure_kind: None,
+                elapsed_ms: 0,
+                output: "Nothing was restored or saved. Priism Actions keeps no caches between jobs, so one job cannot leave something bad for the next.".to_owned(),
+                truncated: false,
+            },
+            _ => session.run_step(&job, step, remaining_timeout_secs),
+        };
+        if matches!(step.kind, StepKind::Run(_)) && outcome.status != StepStatus::RunnerError {
+            match session.step_updates() {
+                Ok(found) => updates = found,
+                Err(problem) => {
+                    outcome.status = StepStatus::Failed;
+                    outcome.failure_kind = Some(FailureKind::Project);
+                    outcome.output.push_str(&format!("\n{problem}\n"));
+                }
+            }
+        }
+        if !updates.summary.trim().is_empty() {
+            outcome.output.push_str("\n--- Step summary ---\n");
+            outcome.output.push_str(&updates.summary);
+        }
+        let forgiven = step.continue_on_error && outcome.status == StepStatus::Failed;
+        if forgiven {
+            outcome.output.push_str(
+                "\nThis step failed, but the job carries on because of continue-on-error.\n",
+            );
+        }
+        job.env.extend(updates.env);
+        let ended = |passed| if passed { "success" } else { "failure" };
+        let ok = outcome.status == StepStatus::Passed;
+        remember_step(
+            &mut ctx,
+            step,
+            ended(ok),
+            ended(ok || forgiven),
+            updates.outputs,
+        );
         let (output, truncated) = if outcome.output.len() > MAX_STEP_OUTPUT_BYTES {
             let (t, _) = truncate_output_tail(outcome.output.as_bytes(), MAX_STEP_OUTPUT_BYTES);
             (t, true)
@@ -946,6 +1174,7 @@ fn execute_single_job(
 
         match outcome.status {
             StepStatus::Passed | StepStatus::Skipped => {}
+            StepStatus::Failed if forgiven => {}
             StepStatus::Failed => {
                 if job_status != JobStatus::RunnerError {
                     job_status = JobStatus::Failed;
@@ -961,17 +1190,39 @@ fn execute_single_job(
         }
     }
 
+    ctx.env.clear();
+    set_env(&mut ctx, &job.env);
+    ctx.job_status = if failed { "failure" } else { "success" }.to_owned();
+    let outputs = render_env(&job.outputs, &ctx);
     let resolved_tools = session.resolved_tools();
     let artifacts = session.artifacts();
     JobRunResult {
         job_id: job.id.clone(),
         job_name: job.name.clone(),
+        outputs,
         status: job_status,
         failure_kind: job_failure_kind,
         elapsed_ms: job_start.elapsed().as_millis() as u64,
         resolved_tools,
         artifacts,
         steps,
+    }
+}
+
+fn remember_step(
+    ctx: &mut ExprContext,
+    step: &StepPlan,
+    outcome: &'static str,
+    conclusion: &'static str,
+    outputs: BTreeMap<String, String>,
+) {
+    if let Some(id) = &step.id {
+        let state = StepState {
+            outputs,
+            outcome,
+            conclusion,
+        };
+        ctx.steps.insert(id.to_ascii_lowercase(), state);
     }
 }
 
@@ -1699,9 +1950,8 @@ jobs:
             &plan,
             &plan.jobs[0],
             &pr_event,
-            &BTreeMap::new(),
+            &Needs::default(),
             "success",
-            None,
         );
         assert_eq!(
             ctx.github.get("ref").map(String::as_str),
@@ -1721,9 +1971,8 @@ jobs:
             &plan,
             &plan.jobs[0],
             &other_ref_event,
-            &BTreeMap::new(),
+            &Needs::default(),
             "success",
-            None,
         );
         assert_eq!(
             other_ctx.github.get("ref").map(String::as_str),
@@ -2116,6 +2365,7 @@ jobs:
             jobs: vec![JobRunResult {
                 job_id: "build".to_owned(),
                 job_name: Some("Build".to_owned()),
+                outputs: BTreeMap::new(),
                 status: JobStatus::Passed,
                 failure_kind: None,
                 elapsed_ms: 10,

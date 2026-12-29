@@ -350,7 +350,7 @@ jobs:
         image: postgres:16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/cache@v4
+      - uses: docker/login-action@v3
         with:
           path: target/
           key: rust-cache
@@ -379,7 +379,7 @@ jobs:
             && d["job_id"] == "package"
             && d["step_index"] == 1
             && d["path"] == "jobs.package.steps[1].uses"
-            && d["message"].as_str().unwrap().contains("actions/cache")
+            && d["message"].as_str().unwrap().contains("docker/login-action")
     }));
     assert!(diags
         .iter()
@@ -394,7 +394,7 @@ jobs:
     assert!(text.contains("Status: rejected (not launchable)"));
     assert!(text.contains("[ERROR] unsupported_action"));
     assert!(text.contains("job=package step=1"));
-    assert!(text.contains("actions/cache@v4"));
+    assert!(text.contains("docker/login-action@v3"));
 }
 
 #[test]

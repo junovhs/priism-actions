@@ -174,10 +174,10 @@ fn run_trusted_windows_archive(
             .limits
             .clone()
             .unwrap_or_else(ResourceLimits::workflow_default),
-        false,
-        // The person trusted this repository, or approved this commit, after
-        // being told that its jobs run without a sandbox.
+        // Nobody is watching these jobs, so they always run in the jail. They get
+        // the internet because most of them download their packages.
         true,
+        false,
         Some(jobs),
         crate::workflow::browser::BrowserProfileConfig::default(),
         None,
@@ -879,12 +879,17 @@ mod tests {
                 .unwrap()
         };
 
-        pack("on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n  win:\n    runs-on: windows-latest\n    steps:\n      - uses: actions/checkout@v4\n      - shell: cmd\n        run: |\n          type hello.txt\n          type o-r-abc\\deep.txt\n  after:\n    needs: lin\n    runs-on: windows-latest\n    steps:\n      - run: echo no\n");
+        let secret = state_dir.path().join("secret.txt");
+        fs::write(&secret, "owner-secret").unwrap();
+        let read_secret = format!("type \"{}\"", secret.display());
+        pack(&"on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n  win:\n    runs-on: windows-latest\n    steps:\n      - uses: actions/checkout@v4\n      - shell: cmd\n        run: |\n          type hello.txt\n          type o-r-abc\\deep.txt\n          SECRET\n          exit /b 0\n  after:\n    needs: lin\n    runs-on: windows-latest\n    steps:\n      - run: echo no\n".replace("SECRET", &read_secret));
         let result = run();
         assert!(result.passed, "{}", result.log);
         assert_eq!(result.stage, Stage::Workflow);
         assert!(result.log.contains("from the project"), "{}", result.log);
         assert!(result.log.contains("still here"), "{}", result.log);
+        // Nobody watches these runs, so they must be in the jail.
+        assert!(!result.log.contains("owner-secret"), "{}", result.log);
         use crate::workflow::exec::JobStatus::{Passed, Skipped};
         let status = |id: &str| {
             let jobs = &result.workflow.as_ref().unwrap().jobs;

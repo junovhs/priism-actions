@@ -37,6 +37,21 @@ set -eu
 python3 -I -m unittest discover -s tests
 ```
 
+## What a workflow can use
+
+Priism Actions reads the whole workflow before it starts anything. If a job needs something it cannot do, it says what and where.
+
+- **Expressions:** `${{ }}` works in commands, `env`, `with`, names, `if` and job `outputs`. The `github`, `env`, `inputs`, `matrix`, `needs`, `steps`, `job` and `runner` values work, along with `contains`, `startsWith`, `endsWith`, `format`, `join`, `toJSON` and `fromJSON`. `hashFiles`, `vars` and most of `github.event` do not.
+- **Passing values on:** steps can write to `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH` and `GITHUB_STEP_SUMMARY`. Jobs can pass outputs to the jobs that need them.
+- **Actions:** `actions/checkout`, `setup-python`, `setup-node`, `upload-artifact` and `download-artifact`, and `dtolnay/rust-toolchain`. Priism Actions does their work itself and never downloads or runs an action's code.
+- **Caches:** `actions/cache` and `Swatinem/rust-cache` steps pass without restoring or saving anything. The job still works, but takes longer. This stops one job leaving something bad for the next.
+- **Secrets:** never given to a job. A job that asks for one, or for `github.token`, does not start.
+- **Pull requests:** whoever opens one picks its branch name. If the name has characters a shell could run as code, a command that includes it is not run.
+
+`github.run_id` and `github.run_number` are the time the run started, because GitHub's own counter is not available here.
+
+To see how many real workflows this version can run, use `scripts/workflow-corpus.py`. It plans about 200 from well-known public projects and runs none of them.
+
 ## Moving a job off GitHub
 
 Running a workflow here does not stop GitHub from running it too. To move a job, preview the change, read the diff, then approve that exact preview.
@@ -89,7 +104,7 @@ Either way, each step gets CPU, memory, process and time limits, and anything it
 
 Steps use PowerShell 7 unless the workflow names another shell, as on GitHub. `powershell`, `cmd`, `bash` and `sh` also work. Bash comes from Git for Windows. Install the Python, Node and Rust versions the workflow asks for. If one is missing, the job stops before it starts and lists it. Linux and macOS jobs in the same workflow are reported as having no host here.
 
-In the desktop app, choose **Trusted repositories** or **Trusted owner** under Automatic checks. On each new commit, trusted repositories run the Windows jobs in `.github/workflows/ci.yml`. **These automatic runs do not use the jail yet.** Once a workflow has moved jobs here, only those run. Jobs for other systems, and jobs that wait for them, are shown as skipped. A repository with no Windows job gets the source check. To run one commit of any repository, find it in the list and select **Run jobs**.
+In the desktop app, choose **Trusted repositories** or **Trusted owner** under Automatic checks. On each new commit, trusted repositories run the Windows jobs in `.github/workflows/ci.yml`. These runs always use the jail, with internet access so they can download packages. They get no access to your files, to other programs on this computer or to your network. Once a workflow has moved jobs here, only those run. Jobs for other systems, and jobs that wait for them, are shown as skipped. A repository with no Windows job gets the source check. To run one commit of any repository, find it in the list and select **Run jobs**.
 
 ## Optional Windows VM
 
@@ -154,7 +169,7 @@ Use recent Rust, Node.js 22.12+ or 24, npm, the [Tauri Linux prerequisites](http
 ```sh
 npm ci
 npm run build
-cargo test --manifest-path src-tauri/Cargo.toml
+(cd src-tauri && cargo test)
 npm run tauri -- build --bundles deb
 ```
 
@@ -162,6 +177,6 @@ After building, run `scripts/test-queue-storage.sh` to check recovery from a ful
 
 Install the package from `src-tauri/target/release/bundle/deb/`. Use `npm run tauri -- dev` for development. Enabling the service uses the path of the executable that started it. Pause a development service before replacing or cleaning its binary.
 
-To compare discovery with GitHub's REST inventory, sign in with GitHub CLI and run `cargo test --manifest-path src-tauri/Cargo.toml compare_inventory -- --ignored --nocapture`. This read-only test uses your personal account by default. Set `PRIISM_TEST_ORG` to a test organization login to check that organization instead. It prints counts and compares eligible IDs and excluded names.
+To compare discovery with GitHub's REST inventory, sign in with GitHub CLI and run `cargo test compare_inventory -- --ignored --nocapture` in `src-tauri`. This read-only test uses your personal account by default. Set `PRIISM_TEST_ORG` to a test organization login to check that organization instead. It prints counts and compares eligible IDs and excluded names.
 
 The design and build setup adapt [KeyHandoff](https://github.com/junovhs/keyhandoff). See [NOTICE](../NOTICE) and the [Apache 2.0 license](../LICENSE).

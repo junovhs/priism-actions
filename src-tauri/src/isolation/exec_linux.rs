@@ -18,6 +18,7 @@ use crate::workflow::exec::{
 };
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
+use crate::workflow::step_files::{StepFiles, StepUpdates, FILES};
 use crate::workflow::toolchain::{HostToolResolver, ResolvedTool, ToolKind, ToolResolver};
 use crate::workflow::{JobPlan, StepKind, StepPlan, ToolSetupSpec, WorkflowPlan};
 use std::fs;
@@ -47,6 +48,10 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "TMPDIR",
     "RUNNER_TEMP",
     "GITHUB_WORKSPACE",
+    "GITHUB_OUTPUT",
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "GITHUB_STEP_SUMMARY",
     "RUNNER_OS",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
@@ -219,6 +224,8 @@ impl StepRunner for LinuxStepRunner {
             uploaded_artifacts: Vec::new(),
             resolved_tools,
             venv_ready: false,
+            step_files: None,
+            extra_path: Vec::new(),
         }))
     }
 }
@@ -241,6 +248,9 @@ struct LinuxJobSession {
     uploaded_artifacts: Vec<ArtifactRecord>,
     resolved_tools: Vec<ResolvedToolSummary>,
     venv_ready: bool,
+    step_files: Option<StepFiles>,
+    /// Folders that steps added through `GITHUB_PATH`, newest first.
+    extra_path: Vec<String>,
 }
 
 impl JobSession for LinuxJobSession {
@@ -250,6 +260,21 @@ impl JobSession for LinuxJobSession {
 
     fn artifacts(&self) -> Vec<ArtifactRecord> {
         self.uploaded_artifacts.clone()
+    }
+
+    fn folders(&self) -> (String, String) {
+        ("/work".to_owned(), "/tmp/runner-temp".to_owned())
+    }
+
+    fn step_updates(&mut self) -> Result<StepUpdates, String> {
+        let updates = self
+            .step_files
+            .take()
+            .map_or(Ok(Default::default()), StepFiles::read)?;
+        for folder in &updates.path {
+            self.extra_path.insert(0, folder.clone());
+        }
+        Ok(updates)
     }
 
     fn run_step(
@@ -281,8 +306,20 @@ impl JobSession for LinuxJobSession {
                 download_artifact(self.artifacts_store.as_ref(), &self.work_dir, spec)
             }
             StepKind::Run(run_spec) => {
+                match StepFiles::create(self._job_tmp.path()) {
+                    Ok(files) => self.step_files = Some(files),
+                    Err(err) => return runner_error(err),
+                }
                 self.run_shell_step(job, step, run_spec, remaining_timeout_secs)
             }
+            StepKind::Cache(_) => StepOutcome {
+                status: StepStatus::Passed,
+                exit_code: Some(0),
+                failure_kind: None,
+                elapsed_ms: 0,
+                output: "Nothing to restore.".to_owned(),
+                truncated: false,
+            },
             StepKind::UnsupportedAction { uses, .. } => StepOutcome {
                 status: StepStatus::RunnerError,
                 exit_code: None,
@@ -419,7 +456,7 @@ impl LinuxJobSession {
             ));
         }
 
-        let mut path_parts: Vec<String> = Vec::new();
+        let mut path_parts: Vec<String> = self.extra_path.clone();
         if self.venv_ready {
             path_parts.push("/venv/bin".to_owned());
         }
@@ -549,6 +586,12 @@ impl LinuxJobSession {
             ]);
         }
 
+        if let Some(files) = &self.step_files {
+            cmd.arg("--bind").arg(files.path()).arg("/tmp/step-files");
+            for (variable, file) in FILES {
+                cmd.args(["--setenv", variable, &format!("/tmp/step-files/{file}")]);
+            }
+        }
         cmd.arg("--bind").arg(&self.work_dir).arg("/work");
         if self.venv_ready {
             cmd.arg("--bind").arg(&self.venv_dir).arg("/venv");
@@ -1459,6 +1502,8 @@ on: [push]
 jobs:
   producer:
     runs-on: ubuntu-latest
+    outputs:
+      word: ${{{{ steps.pass.outputs.word }}}}
     steps:
       - uses: actions/checkout@11d5960a14965b334e7c6d457794a0e9a5070e81
       - name: Write handoff
@@ -1469,6 +1514,13 @@ jobs:
         run: |
           test "$(cat "$RUNNER_TEMP/{marker_name}")" = "{marker_value}"
           echo "HANDOFF_READ_OK"
+      - id: pass
+        run: |
+          mkdir -p tools && printf '#!/bin/sh\necho ADDED_PATH_OK' > tools/my-tool && chmod +x tools/my-tool
+          echo "$GITHUB_WORKSPACE/tools" >> "$GITHUB_PATH"
+          echo "word=handed-on" >> "$GITHUB_OUTPUT"
+          echo "LATER=${{{{ github.workspace }}}}" >> "$GITHUB_ENV"
+      - run: test "$LATER" = /work && my-tool
   sibling:
     runs-on: ubuntu-latest
     needs: [producer]
@@ -1477,6 +1529,7 @@ jobs:
       - name: Confirm isolated runner temp
         run: |
           test ! -e "$RUNNER_TEMP/{marker_name}"
+          test "${{{{ needs.producer.outputs.word }}}}" = handed-on
           echo "SIBLING_ISOLATED_OK"
 "#
         );
@@ -1521,6 +1574,7 @@ jobs:
         );
         let producer = result.jobs.iter().find(|j| j.job_id == "producer").unwrap();
         assert!(producer.steps[2].output.contains("HANDOFF_READ_OK"));
+        assert!(producer.steps[4].output.contains("ADDED_PATH_OK"));
         let sibling = result.jobs.iter().find(|j| j.job_id == "sibling").unwrap();
         assert!(sibling.steps[1].output.contains("SIBLING_ISOLATED_OK"));
 

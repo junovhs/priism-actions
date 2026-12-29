@@ -458,8 +458,8 @@ function App() {
                     "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
                 </p>
                 {onWindows && trust.mode !== "safe" && (
-                  <div className="err" role="note">
-                    These jobs are not sandboxed. They run as your Windows account and can reach your files and the network. Only trust code from people you trust.
+                  <div className="help" role="note">
+                    These jobs run in a jail. They can use the internet, but not your files or other programs on this computer. Jobs that use Bash need Git for Windows 2.98 or newer.
                   </div>
                 )}
                 {trust.mode === "selected" && preview && (
@@ -626,7 +626,7 @@ function App() {
                 {approval.platform === "windows"
                   ? "Starts the Windows VM and runs priism-actions.cmd with network access. Only run trusted code. The VM has its own limits."
                   : approval.platform === "workflow"
-                    ? "Runs the Windows jobs in .github/workflows/ci.yml as your Windows account. They are not sandboxed and can reach your files and the network. Only approve a commit you trust."
+                    ? "Runs the Windows jobs in .github/workflows/ci.yml in a jail. They can use the internet, but not your files or other programs on this computer. Only approve a commit you trust."
                   : approval.platform === "source"
                     ? "Reads the archive and checks JSON files without running project scripts."
                     : "Runs priism-actions.sh if present. Only approve a commit you trust."}

@@ -22,6 +22,7 @@ use crate::workflow::exec::{
 };
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
+use crate::workflow::step_files::{StepFiles, StepUpdates, FILES};
 use crate::workflow::toolchain::{HostToolResolver, ResolvedTool, ToolKind, ToolResolver};
 use crate::workflow::{HostOs, JobPlan, RunSpec, StepKind, StepPlan, ToolSetupSpec, WorkflowPlan};
 use std::fs;
@@ -86,6 +87,10 @@ const RESERVED_ENV: &[&str] = &[
     "RUNNER_OS",
     "GITHUB_WORKSPACE",
     "GITHUB_ACTIONS",
+    "GITHUB_OUTPUT",
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "GITHUB_STEP_SUMMARY",
     "CI",
     "SystemRoot",
     "ComSpec",
@@ -225,6 +230,8 @@ impl StepRunner for WindowsStepRunner {
             uploaded: Vec::new(),
             resolved_tools,
             venv_ready: false,
+            step_files: None,
+            extra_path: Vec::new(),
             job_tmp,
         };
         for dir in [
@@ -260,6 +267,9 @@ struct WindowsJobSession {
     uploaded: Vec<ArtifactRecord>,
     resolved_tools: Vec<ResolvedToolSummary>,
     venv_ready: bool,
+    step_files: Option<StepFiles>,
+    /// Folders that steps added through `GITHUB_PATH`, newest first.
+    extra_path: Vec<PathBuf>,
 }
 
 impl JobSession for WindowsJobSession {
@@ -269,6 +279,22 @@ impl JobSession for WindowsJobSession {
 
     fn artifacts(&self) -> Vec<ArtifactRecord> {
         self.uploaded.clone()
+    }
+
+    fn folders(&self) -> (String, String) {
+        let text = |name| self.seen(name).to_string_lossy().into_owned();
+        (text("work"), text("temp"))
+    }
+
+    fn step_updates(&mut self) -> Result<StepUpdates, String> {
+        let updates = self
+            .step_files
+            .take()
+            .map_or(Ok(Default::default()), StepFiles::read)?;
+        for folder in &updates.path {
+            self.extra_path.insert(0, PathBuf::from(folder));
+        }
+        Ok(updates)
     }
 
     fn run_step(
@@ -304,8 +330,13 @@ impl JobSession for WindowsJobSession {
                     }
                 }
                 let left = timeout.saturating_sub(start.elapsed().as_secs()).max(1);
+                match StepFiles::create(&self.dir("")) {
+                    Ok(files) => self.step_files = Some(files),
+                    Err(err) => return runner_error(err),
+                }
                 self.run_shell(job, step, run, left)
             }
+            StepKind::Cache(_) => passed("Nothing to restore.".to_owned(), start),
             StepKind::UnsupportedAction { uses, .. } => {
                 runner_error(format!("Unsupported action '{uses}'."))
             }
@@ -367,7 +398,7 @@ impl WindowsJobSession {
             error_file: error_file.clone(),
         };
         let spec_file = self.job_tmp.path().join("jail.json");
-        let helper = std::env::current_exe().and_then(|exe| {
+        let helper = jail_program().and_then(|exe| {
             fs::write(&spec_file, serde_json::to_vec(&spec)?)?;
             Ok(exe)
         });
@@ -433,7 +464,9 @@ impl WindowsJobSession {
             }
         }
 
-        let mut path = Vec::new();
+        // One bad entry must not lose the whole list.
+        let usable = |p: &&PathBuf| std::env::join_paths([p]).is_ok();
+        let mut path: Vec<PathBuf> = self.extra_path.iter().filter(usable).cloned().collect();
         if self.venv_ready {
             path.push(self.seen("venv/Scripts"));
         }
@@ -530,8 +563,25 @@ impl WindowsJobSession {
                 cmd.env(key, value);
             }
         }
+        if let Some(name) = self.step_files.as_ref().and_then(|f| f.path().file_name()) {
+            let folder = self.seen(&name.to_string_lossy());
+            for (variable, file) in FILES {
+                cmd.env(variable, folder.join(file));
+            }
+        }
         self.run(cmd, &cwd, run.shell == "cmd", timeout_secs)
     }
+}
+
+/// This program, which starts the jail for a step.
+fn jail_program() -> io::Result<PathBuf> {
+    let this = std::env::current_exe()?;
+    if cfg!(test) {
+        // Unit tests are a different program. Cargo builds the real one beside them.
+        let folder = this.parent().and_then(Path::parent).unwrap_or(&this);
+        return Ok(folder.join("priism-actions.exe"));
+    }
+    Ok(this)
 }
 
 /// The command as Windows takes it. `raw` leaves the arguments as written,
@@ -1081,6 +1131,80 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn steps_and_jobs_pass_values_on() {
+        let yaml = r#"
+on: push
+env:
+  SHARED: ${{ github.event_name }}
+jobs:
+  first:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest]
+        lenient: [true]
+    outputs:
+      tag: ${{ steps.make.outputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: x
+          key: ${{ hashFiles('**/x') }}
+      - id: make
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.lenient
+        run: |
+          mkdir tools | Out-Null
+          "@echo from-added-path" | Set-Content tools/my-tool.cmd
+          "tag=v1.2" >> $env:GITHUB_OUTPUT
+          "LATER=set by a step" >> $env:GITHUB_ENV
+          "SHARED=changed" >> $env:GITHUB_ENV
+          "$env:GITHUB_WORKSPACE/tools" >> $env:GITHUB_PATH
+          "summary text" >> $env:GITHUB_STEP_SUMMARY
+          "root=$('${{ github.workspace }}' -eq $env:GITHUB_WORKSPACE)"
+      - id: fails
+        continue-on-error: true
+        run: exit 3
+      - env:
+          OWN: ${{ env.LATER }}!
+        run: |
+          my-tool
+          "[$env:SHARED] [$env:OWN] [${{ steps.fails.outcome }}] [${{ steps.fails.conclusion }}]"
+          "[$env:GITHUB_REPOSITORY_OWNER] [$env:GITHUB_ACTIONS]"
+  second:
+    needs: first
+    if: needs.first.outputs.tag == 'v1.2'
+    runs-on: windows-latest
+    steps:
+      - shell: cmd
+        run: echo got ${{ needs.first.outputs.tag }} and %SHARED%
+  never:
+    needs: first
+    if: needs.first.outputs.tag == 'other'
+    runs-on: windows-latest
+    steps:
+      - run: exit 1
+"#;
+        let result = run(yaml, ResourceLimits::default());
+        let log = outputs(&result);
+        assert!(result.passed, "{log}");
+        assert!(log.contains("summary text"), "{log}");
+        assert!(log.contains("root=True"), "{log}");
+        assert!(log.contains("from-added-path"), "{log}");
+        assert!(
+            log.contains("[changed] [set by a step!] [failure] [success]"),
+            "{log}"
+        );
+        let second = &result.jobs[1].steps[0].output;
+        assert!(second.contains("got v1.2 and push"), "{second}");
+        assert_eq!(result.jobs[2].steps[0].status, StepStatus::Skipped);
     }
 
     const SHELLS: &str = r#"

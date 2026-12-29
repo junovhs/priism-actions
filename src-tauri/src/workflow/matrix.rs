@@ -1,9 +1,10 @@
 //! OS-independent matrix expansion and `${{ matrix.* }}` / `${{ runner.os }}`
 //! interpolation for workflow jobs. Zero OS `#[cfg]` gates.
 
+use super::expr::{self, Template};
 use super::{
-    expr, Diagnostic, DiagnosticCode, HostOs, JobPlan, MatrixStrategy, RunnerSpec, Severity,
-    StepKind, ToolSetupSpec,
+    Diagnostic, DiagnosticCode, HostOs, JobPlan, MatrixStrategy, RunnerSpec, Severity, StepKind,
+    StepPlan, ToolSetupSpec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +17,7 @@ pub fn resolve_host_os(label: &str) -> HostOs {
     let lower = label.trim().to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "ubuntu-latest" | "ubuntu-24.04" | "ubuntu-22.04" | "linux"
+        "ubuntu-latest" | "ubuntu-24.04" | "ubuntu-22.04" | "ubuntu-slim" | "linux"
     ) {
         HostOs::Linux
     } else if matches!(
@@ -36,44 +37,10 @@ pub fn resolve_host_os(label: &str) -> HostOs {
     }
 }
 
-/// Returns `true` if `s` contains only allowlisted matrix/runner interpolation expressions
-/// (`${{ matrix.<key> }}` or `${{ runner.os }}`), rejecting `secrets.*`, `vars.*`,
-/// `github.token`, or any other expression.
+/// Whether every `${{ }}` in `s` can be filled in while planning, because it needs only the
+/// matrix or the runner's system.
 pub fn has_only_allowed_matrix_expressions(s: &str) -> bool {
-    let mut rest = s;
-    let mut saw_any = false;
-    while let Some(start) = rest.find("${{") {
-        let after_open = &rest[start + 3..];
-        let Some(end) = after_open.find("}}") else {
-            return false;
-        };
-        let inner = after_open[..end].trim();
-        if inner.contains("${{") {
-            return false;
-        }
-        saw_any = true;
-        if is_allowed_matrix_or_runner_key(inner) {
-            rest = &after_open[end + 2..];
-        } else {
-            return false;
-        }
-    }
-    saw_any
-}
-
-fn is_allowed_matrix_or_runner_key(inner: &str) -> bool {
-    let lower = inner.trim().to_ascii_lowercase();
-    if lower == "runner.os" {
-        return true;
-    }
-    if let Some(key) = lower.strip_prefix("matrix.") {
-        return !key.is_empty()
-            && !key.contains('.')
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    }
-    false
+    s.contains("${{") && Template::parse(s).is_ok_and(|t| t.uses_only(&["matrix", "runner"]))
 }
 
 /// Expands all jobs carrying a `strategy` into deterministic concrete `JobPlan`s.
@@ -111,28 +78,14 @@ pub fn expand_matrix_jobs(jobs: Vec<JobPlan>) -> (Vec<JobPlan>, Vec<Diagnostic>)
             expanded.matrix_values = combo.clone();
             sibling_ids.push(expanded_id.clone());
 
-            // Phase 1: substitute ${{ matrix.<key> }} across fields including runs-on.
-            let mut runner_os_str = "";
-            interpolate_job_fields(
-                &mut expanded,
-                &combo,
-                runner_os_str,
-                &job.id,
-                &mut diagnostics,
-            );
-
-            // Phase 2: re-resolve runner labels and HostOs after matrix substitution.
+            // `runs-on` may come from the matrix, and `runner.os` depends on it.
+            interpolate_job(&mut expanded, &combo, "");
             expanded.runner =
                 re_resolve_runner(&expanded.runner.labels, &expanded.id, &mut diagnostics);
-            runner_os_str = expanded.runner.host_os.runner_os_str();
-
-            // Phase 3: substitute ${{ runner.os }} now that host_os is resolved.
-            if !runner_os_str.is_empty() {
-                interpolate_runner_os_in_job(&mut expanded, runner_os_str);
+            let runner_os = expanded.runner.host_os.runner_os_str();
+            if !runner_os.is_empty() {
+                interpolate_job(&mut expanded, &combo, runner_os);
             }
-
-            // Phase 4: validate no unresolved ${{ matrix.* }} remain, re-validate if:
-            // expressions, validate shell compatibility with resolved HostOs, and re-sync tool_setups.
             validate_expanded_job(&mut expanded, &mut diagnostics);
 
             expanded_jobs.push(expanded);
@@ -330,594 +283,114 @@ fn sanitize_slug(raw: &str) -> String {
     out
 }
 
-fn substitute_exprs(
-    input: &str,
-    matrix: &BTreeMap<String, String>,
-    runner_os: &str,
-    path: &str,
-    job_id: &str,
-    step_index: Option<usize>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> String {
-    if !input.contains("${{") {
-        return input.to_string();
-    }
-
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("${{") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 3..];
-        let Some(end) = after_open.find("}}") else {
-            out.push_str(&rest[start..]);
-            return out;
-        };
-        let raw_expr = &after_open[..end];
-        let trimmed = raw_expr.trim();
-        let lower = trimmed.to_ascii_lowercase();
-
-        if lower == "runner.os" && !runner_os.is_empty() {
-            out.push_str(runner_os);
-        } else if let Some(key) = lower.strip_prefix("matrix.") {
-            if let Some(val) = lookup_matrix_key(matrix, key) {
-                out.push_str(val);
-            } else {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    code: DiagnosticCode::UnsupportedExpression,
-                    path: path.to_string(),
-                    job_id: Some(job_id.to_string()),
-                    step_index,
-                    message: format!("Unresolved matrix key '{trimmed}' in job '{job_id}'."),
-                });
-                out.push_str(&rest[start..start + 3 + end + 2]);
-            }
-        } else {
-            out.push_str(&rest[start..start + 3 + end + 2]);
-        }
-
-        rest = &after_open[end + 2..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn lookup_matrix_key<'a>(matrix: &'a BTreeMap<String, String>, lower_key: &str) -> Option<&'a str> {
-    if let Some(v) = matrix.get(lower_key) {
-        return Some(v.as_str());
-    }
-    matrix
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(lower_key))
-        .map(|(_, v)| v.as_str())
-}
-
-fn interpolate_job_fields(
-    job: &mut JobPlan,
-    matrix: &BTreeMap<String, String>,
-    runner_os: &str,
-    template_id: &str,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let job_id = job.id.clone();
-
-    if let Some(ref mut name) = job.name {
-        *name = substitute_exprs(
-            name,
-            matrix,
-            runner_os,
-            &format!("jobs.{template_id}.name"),
-            &job_id,
-            None,
-            diagnostics,
-        );
-    }
-
-    for (idx, label) in job.runner.labels.iter_mut().enumerate() {
-        *label = substitute_exprs(
-            label,
-            matrix,
-            runner_os,
-            &format!("jobs.{template_id}.runs-on[{idx}]"),
-            &job_id,
-            None,
-            diagnostics,
-        );
-    }
-
-    if let Some(ref mut cond) = job.condition {
-        *cond = substitute_matrix_in_condition(
-            cond,
-            matrix,
-            &format!("jobs.{template_id}.if"),
-            &job_id,
-            None,
-            diagnostics,
-        );
-    }
-
-    job.env = interpolate_env_map(
-        &job.env,
-        matrix,
-        runner_os,
-        &format!("jobs.{template_id}.env"),
-        &job_id,
-        None,
-        diagnostics,
-    );
-
-    if let Some(ref mut shell) = job.defaults.shell {
-        *shell = substitute_exprs(
-            shell,
-            matrix,
-            runner_os,
-            &format!("jobs.{template_id}.defaults.run.shell"),
-            &job_id,
-            None,
-            diagnostics,
-        );
-    }
-    if let Some(ref mut wd) = job.defaults.working_directory {
-        *wd = substitute_exprs(
-            wd,
-            matrix,
-            runner_os,
-            &format!("jobs.{template_id}.defaults.run.working-directory"),
-            &job_id,
-            None,
-            diagnostics,
-        );
-    }
-
-    for step in &mut job.steps {
-        let idx = step.index;
-        let step_path = format!("jobs.{template_id}.steps[{idx}]");
-        if let Some(ref mut name) = step.name {
-            *name = substitute_exprs(
-                name,
-                matrix,
-                runner_os,
-                &format!("{step_path}.name"),
-                &job_id,
-                Some(idx),
-                diagnostics,
-            );
-        }
-        if let Some(ref mut cond) = step.condition {
-            *cond = substitute_matrix_in_condition(
-                cond,
-                matrix,
-                &format!("{step_path}.if"),
-                &job_id,
-                Some(idx),
-                diagnostics,
-            );
-        }
-        step.env = interpolate_env_map(
-            &step.env,
-            matrix,
-            runner_os,
-            &format!("{step_path}.env"),
-            &job_id,
-            Some(idx),
-            diagnostics,
-        );
-
-        match &mut step.kind {
-            StepKind::Run(run) => {
-                run.command = substitute_exprs(
-                    &run.command,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.run"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                run.working_directory = substitute_exprs(
-                    &run.working_directory,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.working-directory"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                if let Some(ref mut ewd) = run.explicit_working_directory {
-                    *ewd = substitute_exprs(
-                        ewd,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.working-directory"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-                run.shell = substitute_exprs(
-                    &run.shell,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.shell"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                if let Some(ref mut es) = run.explicit_shell {
-                    *es = substitute_exprs(
-                        es,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.shell"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-            }
-            StepKind::SetupPython(spec) => {
-                spec.python_version = substitute_exprs(
-                    &spec.python_version,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.with.python-version"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                if let Some(ref mut c) = spec.cache {
-                    *c = substitute_exprs(
-                        c,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.cache"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-                if let Some(ref mut p) = spec.cache_dependency_path {
-                    *p = substitute_exprs(
-                        p,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.cache-dependency-path"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-            }
-            StepKind::SetupNode(spec) => {
-                spec.node_version = substitute_exprs(
-                    &spec.node_version,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.with.node-version"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                if let Some(ref mut c) = spec.cache {
-                    *c = substitute_exprs(
-                        c,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.cache"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-                if let Some(ref mut p) = spec.cache_dependency_path {
-                    *p = substitute_exprs(
-                        p,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.cache-dependency-path"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-            }
-            StepKind::SetupRust(spec) => {
-                spec.toolchain = substitute_exprs(
-                    &spec.toolchain,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.with.toolchain"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                for target in &mut spec.targets {
-                    *target = substitute_exprs(
-                        target,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.targets"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-                for comp in &mut spec.components {
-                    *comp = substitute_exprs(
-                        comp,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.components"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-            }
-            StepKind::UploadArtifact(spec) => {
-                spec.name = substitute_exprs(
-                    &spec.name,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.with.name"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                for p in &mut spec.paths {
-                    *p = substitute_exprs(
-                        p,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.path"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-            }
-            StepKind::DownloadArtifact(spec) => {
-                spec.name = substitute_exprs(
-                    &spec.name,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.with.name"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                if let Some(ref mut p) = spec.path {
-                    *p = substitute_exprs(
-                        p,
-                        matrix,
-                        runner_os,
-                        &format!("{step_path}.with.path"),
-                        &job_id,
-                        Some(idx),
-                        diagnostics,
-                    );
-                }
-            }
-            StepKind::Checkout(_) => {}
-            StepKind::UnsupportedAction { uses, with, .. } => {
-                *uses = substitute_exprs(
-                    uses,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.uses"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-                *with = interpolate_env_map(
-                    with,
-                    matrix,
-                    runner_os,
-                    &format!("{step_path}.with"),
-                    &job_id,
-                    Some(idx),
-                    diagnostics,
-                );
-            }
-        }
-    }
-}
-
-fn substitute_matrix_in_condition(
-    cond: &str,
-    matrix: &BTreeMap<String, String>,
-    path: &str,
-    job_id: &str,
-    step_index: Option<usize>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> String {
-    // Handle both `${{ matrix.foo }}` wrapped interpolation and bare `matrix.foo` inside `if:`.
-    let replaced = substitute_exprs(cond, matrix, "", path, job_id, step_index, diagnostics);
-    if !replaced.contains("matrix.") {
-        return replaced;
-    }
-    let mut out = String::with_capacity(replaced.len());
-    let mut rest = replaced.as_str();
-    while let Some(pos) = rest.find("matrix.") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + "matrix.".len()..];
-        let key_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-            .count();
-        let key = &after[..key_len];
-        if !key.is_empty() {
-            if let Some(val) = lookup_matrix_key(matrix, &key.to_ascii_lowercase()) {
-                let escaped = val.replace('\'', "''");
-                out.push('\'');
-                out.push_str(&escaped);
-                out.push('\'');
-                rest = &after[key_len..];
-                continue;
-            }
-        }
-        out.push_str("matrix.");
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn interpolate_env_map(
-    map: &BTreeMap<String, String>,
-    matrix: &BTreeMap<String, String>,
-    runner_os: &str,
-    path: &str,
-    job_id: &str,
-    step_index: Option<usize>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in map {
-        let new_k = substitute_exprs(k, matrix, runner_os, path, job_id, step_index, diagnostics);
-        let new_v = substitute_exprs(
-            v,
-            matrix,
-            runner_os,
-            &format!("{path}.{new_k}"),
-            job_id,
-            step_index,
-            diagnostics,
-        );
-        out.insert(new_k, new_v);
-    }
-    out
-}
-
-fn interpolate_runner_os_in_job(job: &mut JobPlan, runner_os: &str) {
-    let replace = |s: &mut String| {
-        if s.contains("${{") {
-            let mut out = String::with_capacity(s.len());
-            let mut rest = s.as_str();
-            while let Some(start) = rest.find("${{") {
-                out.push_str(&rest[..start]);
-                let after = &rest[start + 3..];
-                let Some(end) = after.find("}}") else {
-                    out.push_str(&rest[start..]);
-                    *s = out;
-                    return;
-                };
-                let inner = after[..end].trim();
-                if inner.eq_ignore_ascii_case("runner.os") {
-                    out.push_str(runner_os);
-                } else {
-                    out.push_str(&rest[start..start + 3 + end + 2]);
-                }
-                rest = &after[end + 2..];
-            }
-            out.push_str(rest);
-            *s = out;
-        }
+/// Fills in `input` if it needs only the matrix (and the runner's system, once known).
+/// Anything else stays as written until the job runs.
+fn substitute_exprs(input: &str, matrix: &BTreeMap<String, String>, runner_os: &str) -> String {
+    let known: &[&str] = if runner_os.is_empty() {
+        &["matrix"]
+    } else {
+        &["matrix", "runner"]
     };
-
-    if let Some(ref mut name) = job.name {
-        replace(name);
-    }
-    let new_env: BTreeMap<String, String> = job
-        .env
-        .iter()
-        .map(|(k, v)| {
-            let mut nk = k.clone();
-            let mut nv = v.clone();
-            replace(&mut nk);
-            replace(&mut nv);
-            (nk, nv)
-        })
-        .collect();
-    job.env = new_env;
-    if let Some(ref mut shell) = job.defaults.shell {
-        replace(shell);
-    }
-    if let Some(ref mut wd) = job.defaults.working_directory {
-        replace(wd);
-    }
-    for step in &mut job.steps {
-        if let Some(ref mut name) = step.name {
-            replace(name);
+    match Template::parse(input) {
+        // Where the job runs decides `runner.temp` and `runner.arch`.
+        Ok(template)
+            if input.contains("${{")
+                && template.uses_only(known)
+                && !["runner.temp", "runner.arch"]
+                    .iter()
+                    .any(|r| input.contains(r)) =>
+        {
+            let mut ctx = expr::ExprContext::new();
+            ctx.matrix = matrix.clone();
+            ctx.runner_os = runner_os.to_owned();
+            template.render(&ctx)
         }
-        let new_senv: BTreeMap<String, String> = step
-            .env
-            .iter()
-            .map(|(k, v)| {
-                let mut nk = k.clone();
-                let mut nv = v.clone();
-                replace(&mut nk);
-                replace(&mut nv);
-                (nk, nv)
+        _ => input.to_owned(),
+    }
+}
+
+/// Fills in every value in the job that can be filled in now.
+fn interpolate_job(job: &mut JobPlan, matrix: &BTreeMap<String, String>, runner_os: &str) {
+    let fill = |s: &mut String| *s = substitute_exprs(s, matrix, runner_os);
+    let fill_env = |env: &mut BTreeMap<String, String>| {
+        *env = std::mem::take(env)
+            .into_iter()
+            .map(|(mut k, mut v)| {
+                fill(&mut k);
+                fill(&mut v);
+                (k, v)
             })
             .collect();
-        step.env = new_senv;
-        match &mut step.kind {
-            StepKind::Run(run) => {
-                replace(&mut run.command);
-                replace(&mut run.working_directory);
-                if let Some(ref mut ewd) = run.explicit_working_directory {
-                    replace(ewd);
-                }
-                replace(&mut run.shell);
-                if let Some(ref mut es) = run.explicit_shell {
-                    replace(es);
-                }
-            }
-            StepKind::SetupPython(spec) => {
-                replace(&mut spec.python_version);
-                if let Some(ref mut c) = spec.cache {
-                    replace(c);
-                }
-                if let Some(ref mut p) = spec.cache_dependency_path {
-                    replace(p);
-                }
-            }
-            StepKind::SetupNode(spec) => {
-                replace(&mut spec.node_version);
-                if let Some(ref mut c) = spec.cache {
-                    replace(c);
-                }
-                if let Some(ref mut p) = spec.cache_dependency_path {
-                    replace(p);
-                }
-            }
-            StepKind::SetupRust(spec) => {
-                replace(&mut spec.toolchain);
-                for t in &mut spec.targets {
-                    replace(t);
-                }
-                for c in &mut spec.components {
-                    replace(c);
-                }
-            }
-            StepKind::UploadArtifact(spec) => {
-                replace(&mut spec.name);
-                for p in &mut spec.paths {
-                    replace(p);
-                }
-            }
-            StepKind::DownloadArtifact(spec) => {
-                replace(&mut spec.name);
-                if let Some(ref mut p) = spec.path {
-                    replace(p);
-                }
-            }
-            StepKind::Checkout(_) => {}
-            StepKind::UnsupportedAction { uses, with, .. } => {
-                replace(uses);
-                let new_with: BTreeMap<String, String> = with
-                    .iter()
-                    .map(|(k, v)| {
-                        let mut nv = v.clone();
-                        replace(&mut nv);
-                        (k.clone(), nv)
-                    })
-                    .collect();
-                *with = new_with;
-            }
-        }
+    };
+    job.name.iter_mut().for_each(fill);
+    job.runner.labels.iter_mut().for_each(fill);
+    fill_env(&mut job.env);
+    job.defaults.shell.iter_mut().for_each(fill);
+    job.defaults.working_directory.iter_mut().for_each(fill);
+    for step in &mut job.steps {
+        step.name.iter_mut().for_each(fill);
+        fill_env(&mut step.env);
+        step.own_env.iter_mut().for_each(fill);
+        each_text(&mut step.kind, &mut |s, _| fill(s));
     }
+}
+
+/// Visits every value in a step that may hold `${{ }}`, and says which one is the command.
+pub fn each_text(kind: &mut StepKind, visit: &mut dyn FnMut(&mut String, bool)) {
+    let mut texts: Vec<&mut String> = Vec::new();
+    match kind {
+        StepKind::Run(run) => {
+            visit(&mut run.command, true);
+            texts.push(&mut run.working_directory);
+            texts.extend(&mut run.explicit_working_directory);
+            texts.push(&mut run.shell);
+            texts.extend(&mut run.explicit_shell);
+        }
+        StepKind::SetupPython(spec) => {
+            texts.push(&mut spec.python_version);
+            texts.extend(&mut spec.cache);
+            texts.extend(&mut spec.cache_dependency_path);
+        }
+        StepKind::SetupNode(spec) => {
+            texts.push(&mut spec.node_version);
+            texts.extend(&mut spec.cache);
+            texts.extend(&mut spec.cache_dependency_path);
+        }
+        StepKind::SetupRust(spec) => {
+            texts.push(&mut spec.toolchain);
+            texts.extend(&mut spec.targets);
+            texts.extend(&mut spec.components);
+        }
+        StepKind::UploadArtifact(spec) => {
+            texts.push(&mut spec.name);
+            texts.extend(&mut spec.paths);
+        }
+        StepKind::DownloadArtifact(spec) => {
+            texts.push(&mut spec.name);
+            texts.extend(&mut spec.path);
+        }
+        StepKind::UnsupportedAction { uses, with, .. } => {
+            texts.push(uses);
+            texts.extend(with.values_mut());
+        }
+        StepKind::Checkout(_) | StepKind::Cache(_) => {}
+    }
+    for text in texts {
+        visit(text, false);
+    }
+}
+
+/// The tools a job's steps set up, in order.
+pub fn tool_setups(steps: &[StepPlan]) -> Vec<ToolSetupSpec> {
+    steps
+        .iter()
+        .filter_map(|step| match &step.kind {
+            StepKind::SetupPython(spec) => Some(ToolSetupSpec::Python(spec.clone())),
+            StepKind::SetupNode(spec) => Some(ToolSetupSpec::Node(spec.clone())),
+            StepKind::SetupRust(spec) => Some(ToolSetupSpec::Rust(spec.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn re_resolve_runner(
@@ -965,22 +438,7 @@ fn re_resolve_runner(
 }
 
 fn validate_expanded_job(job: &mut JobPlan, diagnostics: &mut Vec<Diagnostic>) {
-    // Re-validate job condition after matrix substitution.
-    if let Some(ref cond) = job.condition {
-        if let Err(err) = expr::parse_condition_expr(cond) {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                code: DiagnosticCode::UnsupportedExpression,
-                path: format!("jobs.{}.if", job.id),
-                job_id: Some(job.id.clone()),
-                step_index: None,
-                message: err,
-            });
-        }
-    }
-
     // Validate shell compatibility with resolved host_os and re-sync tool_setups.
-    let mut new_setups = Vec::new();
     let default_shell = job
         .defaults
         .shell
@@ -993,46 +451,22 @@ fn validate_expanded_job(job: &mut JobPlan, diagnostics: &mut Vec<Diagnostic>) {
                 .clone()
                 .unwrap_or_else(|| default_shell.clone());
         }
-        if let Some(ref cond) = step.condition {
-            if let Err(err) = expr::parse_condition_expr(cond) {
-                diagnostics.push(Diagnostic {
-                    severity: Severity::Error,
-                    code: DiagnosticCode::UnsupportedExpression,
-                    path: format!("jobs.{}.steps[{}].if", job.id, step.index),
-                    job_id: Some(job.id.clone()),
-                    step_index: Some(step.index),
-                    message: err,
-                });
-            }
-        }
-        match &step.kind {
-            StepKind::SetupPython(spec) => {
-                new_setups.push(ToolSetupSpec::Python(spec.clone()));
-            }
-            StepKind::SetupNode(spec) => {
-                new_setups.push(ToolSetupSpec::Node(spec.clone()));
-            }
-            StepKind::SetupRust(spec) => {
-                new_setups.push(ToolSetupSpec::Rust(spec.clone()));
-            }
-            StepKind::Run(run) => {
-                if let Some(ref shell) = run.explicit_shell {
-                    if !is_shell_supported_on(shell, job.runner.host_os) {
-                        diagnostics.push(Diagnostic {
-                            severity: Severity::Error,
-                            code: DiagnosticCode::InvalidValue,
-                            path: format!("jobs.{}.steps[{}].shell", job.id, step.index),
-                            job_id: Some(job.id.clone()),
-                            step_index: Some(step.index),
-                            message: unsupported_shell_message(shell, job.runner.host_os),
-                        });
-                    }
+        if let StepKind::Run(run) = &step.kind {
+            if let Some(shell) = &run.explicit_shell {
+                if !is_shell_supported_on(shell, job.runner.host_os) {
+                    diagnostics.push(Diagnostic {
+                        severity: Severity::Error,
+                        code: DiagnosticCode::InvalidValue,
+                        path: format!("jobs.{}.steps[{}].shell", job.id, step.index),
+                        job_id: Some(job.id.clone()),
+                        step_index: Some(step.index),
+                        message: unsupported_shell_message(shell, job.runner.host_os),
+                    });
                 }
             }
-            _ => {}
         }
     }
-    job.tool_setups = new_setups;
+    job.tool_setups = tool_setups(&job.steps);
 }
 
 /// Returns whether `shell` is allowed on `host_os`.
@@ -1217,8 +651,8 @@ jobs:
     }
 
     #[test]
-    fn rejects_unresolved_matrix_key_and_cap_exceeded() {
-        let unresolved = plan(
+    fn missing_matrix_key_is_empty_and_cap_is_enforced() {
+        let missing = plan(
             r#"
 on: push
 jobs:
@@ -1228,14 +662,14 @@ jobs:
       matrix:
         node: ["20"]
     steps:
-      - run: echo "${{ matrix.missing }}"
+      - run: echo "[${{ matrix.missing }}] ${{ matrix.node }}"
 "#,
         );
-        assert!(!unresolved.launchable);
-        assert!(unresolved
-            .diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::UnsupportedExpression));
+        assert!(missing.launchable, "{:?}", missing.diagnostics);
+        let StepKind::Run(run) = &missing.jobs[0].steps[0].kind else {
+            panic!("not a run step");
+        };
+        assert_eq!(run.command, "echo \"[] 20\"");
 
         let too_big = plan(
             r#"

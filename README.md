@@ -6,7 +6,7 @@ Point Priism Actions at a commit. It reads the workflow you already have, runs i
 
 ## What it does
 
-- **Runs your workflows as written.** It handles push, pull request, schedule and manual triggers, build matrices, artifacts and headless browser jobs. If a job needs something it can't run yet, it tells you before anything starts.
+- **Runs your workflows as written.** It handles push, pull request, schedule and manual triggers, build matrices, expressions, values passed between steps and jobs, artifacts and headless browser jobs. If a job needs something it can't run yet, it tells you before anything starts.
 - **Keeps jobs in their place.** Each job runs in its own jail, away from your personal files. Every job gets a temporary checkout, a clean environment and firm CPU, memory and time limits.
 - **Moves jobs off GitHub one at a time.** Preview the exact change, approve it, and undo it whenever you like.
 - **Shows where your minutes go.** Review 30 days of GitHub Actions usage and find the runs you don't need.
@@ -17,7 +17,7 @@ Point Priism Actions at a commit. It reads the workflow you already have, runs i
 | | Status |
 |---|---|
 | **Linux** | Runs workflow jobs, each in a [Bubblewrap](https://github.com/containers/bubblewrap) jail |
-| **Windows 11** | Runs workflow jobs, each in a Windows app container, with no administrator rights. The same kind of jail stopped all 16 break-in attempts in our tests while a real desktop app still built inside it. Automatic checks don't use it yet |
+| **Windows 11** | Runs workflow jobs, each in a Windows app container, with no administrator rights. The same kind of jail stopped all 16 break-in attempts in our tests while a real desktop app still built inside it. Automatic checks use it too |
 | **macOS** | Checks source files today. Workflow jobs are planned |
 
 The goal is simple: need a Mac job? Put Priism Actions on a Mac.
@@ -46,4 +46,4 @@ Priism Actions is an early prototype, built in the open. Use it for code you tru
 - [Reference](docs/REFERENCE.md): setup, every command, and the limits
 - [Product direction](PRODUCT.md): why it exists and what comes next
 
-Its design and build setup adapt [KeyHandoff](https://github.com/junovhs/keyhandoff). See [NOTICE](NOTICE) and the [Apache 2.0 license](LICENSE).
+Its design and build setup adapt [KeyHandoff](https://github.com/junovhs/keyhandoff). Parts of its workflow support come from [wrkflw](https://github.com/bahdotsh/wrkflw). See [NOTICE](NOTICE) and the [Apache 2.0 license](LICENSE).

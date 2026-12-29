@@ -896,6 +896,7 @@ mod tests {
         steps: Vec<StepRunResult>,
     ) -> JobRunResult {
         JobRunResult {
+            outputs: Default::default(),
             job_id: job_id.to_owned(),
             job_name: job_name.map(str::to_owned),
             status,

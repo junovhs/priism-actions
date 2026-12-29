@@ -398,6 +398,13 @@ fn write_step(out: &mut String, step: &StepPlan) {
                 let _ = writeln!(out, "          (empty)");
             }
         }
+        StepKind::Cache(action) => {
+            let _ = writeln!(
+                out,
+                "        cache: {} (nothing is kept between jobs)",
+                action.raw
+            );
+        }
         StepKind::UnsupportedAction { uses, with, .. } => {
             let _ = writeln!(out, "        unsupported-action: {uses}");
             if !with.is_empty() {
@@ -524,7 +531,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/cache@v4
+      - uses: docker/login-action@v3
 "#;
         let plan = plan_workflow_yaml(
             WorkflowSource::File {
@@ -537,6 +544,6 @@ jobs:
         assert!(text.contains("Status: rejected (not launchable)"));
         assert!(text.contains("[ERROR] unsupported_action"));
         assert!(text.contains("job=test step=0"));
-        assert!(text.contains("unsupported-action: actions/cache@v4"));
+        assert!(text.contains("unsupported-action: docker/login-action@v3"));
     }
 }

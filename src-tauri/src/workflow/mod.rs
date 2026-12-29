@@ -13,6 +13,7 @@ pub mod parser;
 pub mod render;
 pub mod routing_sim;
 pub mod snapshot;
+pub mod step_files;
 pub mod toolchain;
 
 use serde::{Deserialize, Serialize};
@@ -192,6 +193,9 @@ pub struct JobPlan {
     pub checkout: Option<CheckoutSpec>,
     pub tool_setups: Vec<ToolSetupSpec>,
     pub steps: Vec<StepPlan>,
+    /// Values this job passes on, as written. They are worked out when it ends.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<String, String>,
     pub launchable: bool,
 }
 
@@ -203,7 +207,11 @@ pub struct StepPlan {
     pub condition: Option<String>,
     pub continue_on_error: bool,
     pub timeout_minutes: Option<u32>,
+    /// The job's variables with this step's own on top.
     pub env: BTreeMap<String, String>,
+    /// The names in `env` that this step sets itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own_env: Vec<String>,
     pub kind: StepKind,
 }
 
@@ -217,6 +225,8 @@ pub enum StepKind {
     UploadArtifact(UploadArtifactSpec),
     DownloadArtifact(DownloadArtifactSpec),
     Run(RunSpec),
+    /// Restores and saves nothing, because nothing is kept from one job to the next.
+    Cache(ActionRef),
     UnsupportedAction {
         uses: String,
         action: Option<ActionRef>,

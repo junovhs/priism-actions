@@ -52,6 +52,18 @@ pub fn parse_action_ref(raw: &str) -> Option<ActionRef> {
     })
 }
 
+/// Actions that only save time. A job must already work when they find nothing.
+fn is_cache(repository: &str) -> bool {
+    matches!(
+        repository,
+        "actions/cache" | "actions/cache/restore" | "actions/cache/save" | "Swatinem/rust-cache"
+    )
+}
+
+pub fn is_cache_step(uses: &str) -> bool {
+    parse_action_ref(uses).is_some_and(|action| is_cache(&action.repository))
+}
+
 pub fn plan_uses_step(
     uses: &str,
     with: &BTreeMap<String, String>,
@@ -96,6 +108,21 @@ pub fn plan_uses_step(
         }
         "actions/download-artifact" => {
             plan_download_artifact(action_ref, with, step_path, job_id, step_index, diagnostics)
+        }
+        name if is_cache(name) => {
+            if let Some(value) = with.get("fail-on-cache-miss").filter(|v| *v != "false") {
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: DiagnosticCode::UnsupportedActionInput,
+                    path: format!("{step_path}.with.fail-on-cache-miss"),
+                    job_id: Some(job_id.to_string()),
+                    step_index: Some(step_index),
+                    message: format!(
+                        "Unsupported fail-on-cache-miss '{value}' for {name}: Priism Actions keeps no caches, so this step would always fail."
+                    ),
+                });
+            }
+            StepKind::Cache(action_ref)
         }
         _ => {
             diagnostics.push(Diagnostic {
@@ -278,6 +305,8 @@ fn plan_setup_python(
                     cache_dependency_path = Some(value.clone());
                 }
             }
+            // Only the Python versions installed here are used, whatever these say.
+            "allow-prereleases" | "check-latest" => {}
             other => {
                 diagnostics.push(Diagnostic {
                     severity: Severity::Error,
@@ -563,6 +592,9 @@ fn plan_upload_artifact(
                     ),
                 }),
             },
+            // The run keeps its files either way, and replaces one with the same name.
+            "compression-level" | "overwrite" => {}
+            "retention-days" if value.contains("${{") => {}
             "retention-days" => match value.trim().parse::<u32>() {
                 Ok(days) if (1..=400).contains(&days) => retention_days = Some(days),
                 _ => diagnostics.push(Diagnostic {
@@ -589,20 +621,7 @@ fn plan_upload_artifact(
         }
     }
 
-    let name = match name {
-        Some(n) => n,
-        None => {
-            diagnostics.push(Diagnostic {
-                severity: Severity::Error,
-                code: DiagnosticCode::MissingRequiredField,
-                path: format!("{step_path}.with.name"),
-                job_id: Some(job_id.to_string()),
-                step_index: Some(step_index),
-                message: "actions/upload-artifact requires 'with.name'.".to_string(),
-            });
-            String::new()
-        }
-    };
+    let name = name.unwrap_or_else(|| "artifact".to_owned());
 
     if paths.is_empty() && !with.contains_key("path") {
         diagnostics.push(Diagnostic {

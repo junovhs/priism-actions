@@ -1,7 +1,8 @@
+use super::expr::Template;
 use super::{
     actions, matrix, sha256_hex, ConcurrencySpec, Diagnostic, DiagnosticCode, HostOs, JobPlan,
-    MatrixStrategy, RunDefaults, RunSpec, RunnerSpec, Severity, StepKind, StepPlan, ToolSetupSpec,
-    TriggerFilters, TriggerSpec, WorkflowPlan, WorkflowSource, WORKFLOW_SCHEMA_VERSION,
+    MatrixStrategy, RunDefaults, RunSpec, RunnerSpec, Severity, StepKind, StepPlan, TriggerFilters,
+    TriggerSpec, WorkflowPlan, WorkflowSource, WORKFLOW_SCHEMA_VERSION,
 };
 use std::collections::BTreeMap;
 use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
@@ -97,19 +98,24 @@ pub fn parse_workflow_yaml(source: WorkflowSource, yaml_text: &str) -> WorkflowP
                     "Workflow 'name' must be a scalar.",
                 ),
             },
-            "run-name" => {
-                push_error(
-                    &mut diagnostics,
-                    DiagnosticCode::UnsupportedFeature,
-                    "run-name",
-                    None,
-                    None,
-                    "Unsupported workflow key 'run-name'.",
-                );
-            }
+            // Only GitHub shows it.
+            "run-name" => {}
             "on" => {
                 has_on = true;
+                let before = diagnostics.len();
                 parse_triggers(v, &mut triggers, &mut diagnostics);
+                let runs_here = triggers
+                    .iter()
+                    .any(|t| !matches!(t, TriggerSpec::Unsupported { .. }));
+                if runs_here {
+                    // The workflow still runs for its other events.
+                    for d in &mut diagnostics[before..] {
+                        if d.code == DiagnosticCode::UnsupportedTrigger {
+                            d.severity = Severity::Warning;
+                            d.message.push_str(" It never starts this workflow here.");
+                        }
+                    }
+                }
             }
             "permissions" => {
                 parse_permissions(v, "permissions", None, &mut permissions, &mut diagnostics);
@@ -453,6 +459,7 @@ fn scalar_to_string(y: &Yaml) -> Option<String> {
     }
 }
 
+/// For values that must be known before anything runs.
 fn check_expression(
     value: &str,
     path: &str,
@@ -460,10 +467,11 @@ fn check_expression(
     step_index: Option<usize>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    check_expression_ctx(value, path, job_id, step_index, false, diagnostics);
+    check_early_expression(value, path, job_id, step_index, false, diagnostics);
 }
 
-fn check_expression_ctx(
+/// As above, but a matrix job may take the value from its matrix.
+fn check_early_expression(
     value: &str,
     path: &str,
     job_id: Option<&str>,
@@ -471,19 +479,49 @@ fn check_expression_ctx(
     allow_matrix_expr: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if value.contains("${{") {
-        if allow_matrix_expr && matrix::has_only_allowed_matrix_expressions(value) {
-            return;
-        }
+    if value.contains("${{")
+        && !(allow_matrix_expr && matrix::has_only_allowed_matrix_expressions(value))
+    {
         push_error(
             diagnostics,
             DiagnosticCode::UnsupportedExpression,
             path,
             job_id,
             step_index,
-            "GitHub Actions expressions ('${{ ... }}') are not supported yet.",
+            "Expressions ('${{ ... }}') are not supported here.",
         );
     }
+}
+
+/// For values filled in as the job runs. Only a step can use what earlier steps left.
+fn check_template(
+    value: &str,
+    path: &str,
+    job_id: Option<&str>,
+    step_index: Option<usize>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !value.contains("${{") {
+        return;
+    }
+    let problem = match Template::parse(value) {
+        Err(err) => err,
+        Ok(template) if step_index.is_none() && template.uses("steps") => {
+            "'steps' is only available inside a step.".to_owned()
+        }
+        Ok(template) if job_id.is_none() && !template.uses_only(&["github", "inputs"]) => {
+            "Only 'github' and 'inputs' are available here.".to_owned()
+        }
+        Ok(_) => return,
+    };
+    push_error(
+        diagnostics,
+        DiagnosticCode::UnsupportedExpression,
+        path,
+        job_id,
+        step_index,
+        &problem,
+    );
 }
 
 fn parse_string_list(
@@ -511,7 +549,7 @@ fn parse_string_list_ctx(
                 let item_path = format!("{path}[{idx}]");
                 match scalar_to_string(item) {
                     Some(s) => {
-                        check_expression_ctx(
+                        check_early_expression(
                             &s,
                             &item_path,
                             job_id,
@@ -535,7 +573,14 @@ fn parse_string_list_ctx(
         }
         other => match scalar_to_string(other) {
             Some(s) => {
-                check_expression_ctx(&s, path, job_id, step_index, allow_matrix_expr, diagnostics);
+                check_early_expression(
+                    &s,
+                    path,
+                    job_id,
+                    step_index,
+                    allow_matrix_expr,
+                    diagnostics,
+                );
                 vec![s]
             }
             None => {
@@ -1012,7 +1057,7 @@ fn parse_env_map_ctx(
             continue;
         };
         let env_path = format!("{path}.{key}");
-        check_expression_ctx(
+        check_early_expression(
             &key,
             &env_path,
             job_id,
@@ -1022,14 +1067,7 @@ fn parse_env_map_ctx(
         );
         match scalar_to_string(v) {
             Some(val) => {
-                check_expression_ctx(
-                    &val,
-                    &env_path,
-                    job_id,
-                    step_index,
-                    allow_matrix_expr,
-                    diagnostics,
-                );
+                check_template(&val, &env_path, job_id, step_index, diagnostics);
                 out.insert(key, val);
             }
             None if matches!(v, Yaml::Null) => {
@@ -1197,9 +1235,9 @@ fn parse_job(
     let mut timeout_minutes = None;
     let mut strategy: Option<MatrixStrategy> = None;
     let mut checkout = None;
-    let mut tool_setups = Vec::new();
     let mut steps = Vec::new();
     let mut steps_node: Option<&Yaml> = None;
+    let mut outputs = BTreeMap::new();
 
     let Some(map) = node.as_hash() else {
         push_error(
@@ -1224,8 +1262,9 @@ fn parse_job(
             matrix_values: BTreeMap::new(),
             template_job_id: None,
             checkout,
-            tool_setups,
+            tool_setups: Vec::new(),
             steps,
+            outputs,
             launchable: false,
         };
     };
@@ -1248,14 +1287,7 @@ fn parse_job(
         match key.as_str() {
             "name" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression_ctx(
-                        &s,
-                        &field_path,
-                        Some(job_id),
-                        None,
-                        allow_matrix_expr,
-                        diagnostics,
-                    );
+                    check_template(&s, &field_path, Some(job_id), None, diagnostics);
                     name = Some(s);
                 }
                 None => push_error(
@@ -1276,17 +1308,15 @@ fn parse_job(
             }
             "if" => match scalar_to_string(v) {
                 Some(s) => {
-                    if !(allow_matrix_expr && s.contains("matrix.")) {
-                        if let Err(err) = super::expr::parse_condition_expr(&s) {
-                            push_error(
-                                diagnostics,
-                                DiagnosticCode::UnsupportedExpression,
-                                &field_path,
-                                Some(job_id),
-                                None,
-                                &err,
-                            );
-                        }
+                    if let Err(err) = job_condition(&s) {
+                        push_error(
+                            diagnostics,
+                            DiagnosticCode::UnsupportedExpression,
+                            &field_path,
+                            Some(job_id),
+                            None,
+                            &err,
+                        );
                     }
                     condition = Some(s);
                 }
@@ -1328,8 +1358,21 @@ fn parse_job(
             "steps" => {
                 steps_node = Some(v);
             }
-            "services" | "container" | "concurrency" | "environment" | "outputs" | "uses"
-            | "secrets" => {
+            "outputs" => {
+                parse_env_map_ctx(
+                    v,
+                    &field_path,
+                    Some(job_id),
+                    // Outputs are read when the job ends, so they can use its steps.
+                    Some(0),
+                    false,
+                    &mut outputs,
+                    diagnostics,
+                );
+            }
+            // One job runs at a time, so jobs in a group never overlap.
+            "concurrency" => {}
+            "services" | "container" | "environment" | "uses" | "secrets" => {
                 push_error(
                     diagnostics,
                     DiagnosticCode::UnsupportedFeature,
@@ -1407,22 +1450,8 @@ fn parse_job(
                         allow_matrix_expr,
                         diagnostics,
                     );
-                    match &step.kind {
-                        StepKind::Checkout(spec) => {
-                            if checkout.is_none() {
-                                checkout = Some(spec.clone());
-                            }
-                        }
-                        StepKind::SetupPython(spec) => {
-                            tool_setups.push(ToolSetupSpec::Python(spec.clone()));
-                        }
-                        StepKind::SetupNode(spec) => {
-                            tool_setups.push(ToolSetupSpec::Node(spec.clone()));
-                        }
-                        StepKind::SetupRust(spec) => {
-                            tool_setups.push(ToolSetupSpec::Rust(spec.clone()));
-                        }
-                        _ => {}
+                    if let StepKind::Checkout(spec) = &step.kind {
+                        checkout.get_or_insert_with(|| spec.clone());
                     }
                     steps.push(step);
                 }
@@ -1460,8 +1489,9 @@ fn parse_job(
         matrix_values: BTreeMap::new(),
         template_job_id: None,
         checkout,
-        tool_setups,
+        tool_setups: matrix::tool_setups(&steps),
         steps,
+        outputs,
         launchable: false,
     }
 }
@@ -1749,6 +1779,8 @@ fn parse_step(
     let mut continue_on_error = false;
     let mut timeout_minutes = None;
     let mut env = job_env.clone();
+    let mut own_env = BTreeMap::new();
+    let mut with_problems = Vec::new();
     let mut uses: Option<String> = None;
     let mut run_cmd: Option<String> = None;
     let mut with = BTreeMap::new();
@@ -1772,6 +1804,7 @@ fn parse_step(
             continue_on_error,
             timeout_minutes,
             env,
+            own_env: Vec::new(),
             kind: StepKind::UnsupportedAction {
                 uses: String::new(),
                 action: None,
@@ -1810,14 +1843,7 @@ fn parse_step(
             },
             "name" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression_ctx(
-                        &s,
-                        &field_path,
-                        Some(job_id),
-                        Some(index),
-                        allow_matrix_expr,
-                        diagnostics,
-                    );
+                    check_template(&s, &field_path, Some(job_id), Some(index), diagnostics);
                     name = Some(s);
                 }
                 None => push_error(
@@ -1831,17 +1857,15 @@ fn parse_step(
             },
             "if" => match scalar_to_string(v) {
                 Some(s) => {
-                    if !(allow_matrix_expr && s.contains("matrix.")) {
-                        if let Err(err) = super::expr::parse_condition_expr(&s) {
-                            push_error(
-                                diagnostics,
-                                DiagnosticCode::UnsupportedExpression,
-                                &field_path,
-                                Some(job_id),
-                                Some(index),
-                                &err,
-                            );
-                        }
+                    if let Err(err) = super::expr::parse_condition_expr(&s) {
+                        push_error(
+                            diagnostics,
+                            DiagnosticCode::UnsupportedExpression,
+                            &field_path,
+                            Some(job_id),
+                            Some(index),
+                            &err,
+                        );
                     }
                     condition = Some(s);
                 }
@@ -1857,30 +1881,12 @@ fn parse_step(
             "continue-on-error" => match v {
                 Yaml::Boolean(b) => {
                     continue_on_error = *b;
-                    if *b {
-                        push_error(
-                            diagnostics,
-                            DiagnosticCode::UnsupportedFeature,
-                            &field_path,
-                            Some(job_id),
-                            Some(index),
-                            "Step 'continue-on-error: true' is not supported yet.",
-                        );
-                    }
                 }
                 Yaml::String(s) => {
                     check_expression(s, &field_path, Some(job_id), Some(index), diagnostics);
                     match s.trim().to_ascii_lowercase().as_str() {
                         "true" => {
                             continue_on_error = true;
-                            push_error(
-                                diagnostics,
-                                DiagnosticCode::UnsupportedFeature,
-                                &field_path,
-                                Some(job_id),
-                                Some(index),
-                                "Step 'continue-on-error: true' is not supported yet.",
-                            );
                         }
                         "false" => continue_on_error = false,
                         _ => push_error(
@@ -1913,7 +1919,7 @@ fn parse_step(
                     Some(job_id),
                     Some(index),
                     allow_matrix_expr,
-                    &mut env,
+                    &mut own_env,
                     diagnostics,
                 );
             }
@@ -1939,19 +1945,12 @@ fn parse_step(
                     index,
                     allow_matrix_expr,
                     &mut with,
-                    diagnostics,
+                    &mut with_problems,
                 );
             }
             "run" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression_ctx(
-                        &s,
-                        &field_path,
-                        Some(job_id),
-                        Some(index),
-                        allow_matrix_expr,
-                        diagnostics,
-                    );
+                    check_template(&s, &field_path, Some(job_id), Some(index), diagnostics);
                     run_cmd = Some(s);
                 }
                 None => push_error(
@@ -1965,7 +1964,7 @@ fn parse_step(
             },
             "shell" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression_ctx(
+                    check_early_expression(
                         &s,
                         &field_path,
                         Some(job_id),
@@ -1986,14 +1985,7 @@ fn parse_step(
             },
             "working-directory" => match scalar_to_string(v) {
                 Some(s) => {
-                    check_expression_ctx(
-                        &s,
-                        &field_path,
-                        Some(job_id),
-                        Some(index),
-                        allow_matrix_expr,
-                        diagnostics,
-                    );
+                    check_template(&s, &field_path, Some(job_id), Some(index), diagnostics);
                     explicit_wd = Some(s);
                 }
                 None => push_error(
@@ -2018,6 +2010,13 @@ fn parse_step(
         }
     }
 
+    env.extend(own_env.clone());
+    let own_env = own_env.into_keys().collect();
+    // A cache step does nothing here, so it does not matter what it was given.
+    if !uses.as_deref().is_some_and(actions::is_cache_step) {
+        diagnostics.append(&mut with_problems);
+    }
+
     let kind = match (uses, run_cmd) {
         (Some(u), None) => {
             if explicit_shell.is_some() {
@@ -2039,6 +2038,21 @@ fn parse_step(
                     Some(index),
                     "Step with 'uses' cannot specify 'working-directory'.",
                 );
+            }
+            if u.starts_with("actions/setup-") || u.starts_with("dtolnay/rust-toolchain@") {
+                // Tools are found before the first step runs.
+                for (key, value) in &with {
+                    if Template::parse(value).is_ok_and(|t| t.uses("steps")) {
+                        push_error(
+                            diagnostics,
+                            DiagnosticCode::UnsupportedExpression,
+                            &format!("{step_path}.with.{key}"),
+                            Some(job_id),
+                            Some(index),
+                            "A tool's version cannot come from an earlier step yet.",
+                        );
+                    }
+                }
             }
             actions::plan_uses_step(&u, &with, &step_path, job_id, index, diagnostics)
         }
@@ -2135,6 +2149,7 @@ fn parse_step(
         continue_on_error,
         timeout_minutes,
         env,
+        own_env,
         kind,
     }
 }
@@ -2176,7 +2191,7 @@ fn parse_with_map(
             continue;
         };
         let input_path = format!("{path}.{key}");
-        check_expression_ctx(
+        check_early_expression(
             &key,
             &input_path,
             Some(job_id),
@@ -2186,12 +2201,11 @@ fn parse_with_map(
         );
         match scalar_to_string(v) {
             Some(val) => {
-                check_expression_ctx(
+                check_template(
                     &val,
                     &input_path,
                     Some(job_id),
                     Some(step_index),
-                    allow_matrix_expr,
                     diagnostics,
                 );
                 out.insert(key, val);
@@ -2206,6 +2220,13 @@ fn parse_with_map(
             ),
         }
     }
+}
+
+fn job_condition(raw: &str) -> Result<(), String> {
+    if super::expr::parse_condition_expr(raw)?.uses("steps") {
+        return Err("'steps' is only available inside a step.".to_owned());
+    }
+    Ok(())
 }
 
 fn parse_positive_u32(
@@ -2265,6 +2286,7 @@ fn validate_working_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflow::ToolSetupSpec;
 
     fn inline() -> WorkflowSource {
         WorkflowSource::Inline {

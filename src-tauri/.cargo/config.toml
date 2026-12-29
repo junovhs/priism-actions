@@ -1,0 +1,5 @@
+# Release builds of Microsoft's MXC library include usage reporting unless this is
+# empty. build.rs stops the build if it is missing.
+# It is here, not in the repository root, because Ishoo writes its own file there.
+[env]
+MXC_TELEMETRY_COMPONENT_PATH = { value = "", force = true }

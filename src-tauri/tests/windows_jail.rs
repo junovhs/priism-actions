@@ -57,6 +57,10 @@ jobs:
           type file.txt > draft.txt
           move draft.txt copy.txt
           type copy.txt
+          echo word=handed on>> %GITHUB_OUTPUT%
+        id: move
+      - shell: cmd
+        run: echo got [${{{{ steps.move.outputs.word }}}}]
       - shell: cmd
         run: exit /b 7
 "#,
@@ -110,6 +114,7 @@ jobs:
     assert!(!is_running(&pid(&jailed)), "{jailed}");
     // Ordinary work still runs, and the project's own exit code comes back.
     assert!(jailed.contains("from the commit"), "{jailed}");
+    assert!(jailed.contains("got [handed on]"), "{jailed}");
     assert!(jailed.contains("\"exit_code\": 7"), "{jailed}");
 }
 
