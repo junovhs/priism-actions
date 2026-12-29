@@ -107,7 +107,7 @@ enum Stage {
     Cancelled,
 }
 
-#[derive(serde::Serialize, Debug)]
+#[derive(Clone, serde::Serialize, Debug)]
 struct Run {
     sha: String,
     stage: Stage,

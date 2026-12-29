@@ -1,8 +1,12 @@
 use super::*;
-use crate::workflow::exec::{execute_workflow_plan, format_run_text, ExecOptions, StepRunner};
+use crate::workflow::events::WorkflowEvent;
+use crate::workflow::exec::{
+    execute_workflow_plan, execute_workflow_plan_for_event, format_run_text, ExecOptions,
+    StepRunner,
+};
 use crate::workflow::limits::ResourceLimits;
 use crate::workflow::snapshot::SnapshotRequest;
-#[cfg(any(test, target_os = "linux", windows))]
+#[cfg(any(test, target_os = "linux"))]
 use crate::workflow::snapshot::DEFAULT_WORKFLOW_PATH;
 use std::thread::{self, JoinHandle};
 
@@ -23,6 +27,7 @@ fn execute_workflow_request(
     browser: crate::workflow::browser::BrowserProfileConfig,
     artifacts_dir: Option<PathBuf>,
     host_registry: crate::isolation::hosts::HostRegistry,
+    event: Option<&WorkflowEvent>,
     step_runner: &dyn StepRunner,
 ) -> Result<Run> {
     if let Err(e) = limits.validate() {
@@ -92,7 +97,12 @@ fn execute_workflow_request(
         artifacts_dir,
         host_registry,
     };
-    let result = execute_workflow_plan(&plan, req, scope, &options, step_runner);
+    let result = match event {
+        Some(event) => {
+            execute_workflow_plan_for_event(&plan, req, scope, event, &options, step_runner)
+        }
+        None => execute_workflow_plan(&plan, req, scope, &options, step_runner),
+    };
     let log = format_run_text(&result);
     let passed = result.passed;
     let revision = result.revision.clone();
@@ -125,65 +135,151 @@ fn windows_jobs(plan: &crate::workflow::WorkflowPlan) -> Vec<String> {
     }
 }
 
-/// Runs a trusted repository's Windows jobs. A repository without any gets the
-/// source check, and the result says why.
+/// Whether a push of `event` starts this workflow. The files a push changed are not
+/// known here, so path filters are ignored: running too often is safer than not at all.
+#[cfg(windows)]
+fn starts_on_push(plan: &crate::workflow::WorkflowPlan, event: &WorkflowEvent) -> bool {
+    use crate::workflow::{events, TriggerSpec};
+    let mut plan = plan.clone();
+    for trigger in &mut plan.triggers {
+        if let TriggerSpec::Push(filters) = trigger {
+            filters.paths.clear();
+            filters.paths_ignore.clear();
+        }
+    }
+    matches!(
+        events::match_workflow_event(&plan, event),
+        events::TriggerMatchOutcome::Matched { .. }
+    )
+}
+
+/// Runs the Windows jobs of every workflow that a push to `branch` starts. A
+/// repository without any gets the source check, and the result says why.
 #[cfg(windows)]
 fn run_trusted_windows_archive(
     item: &Item,
     config: &Config,
     archive: &std::path::Path,
+    branch: &str,
     step_runner: &dyn StepRunner,
 ) -> Result<Run> {
-    let source_only = |reason: String| {
+    let event = WorkflowEvent {
+        repository: item.repo.name.clone(),
+        sha: item.repo.sha.clone(),
+        ref_name: format!("refs/heads/{branch}"),
+        ..WorkflowEvent::default()
+    };
+    let mut notes = Vec::new();
+    let mut runs = Vec::new();
+    for path in crate::workflow::snapshot::archive_workflow_paths(archive)? {
+        let req = SnapshotRequest::Archive {
+            archive_path: archive.to_string_lossy().into_owned(),
+            workflow_path: path.clone(),
+        };
+        let plan = crate::workflow::plan_from_snapshot(&req)?;
+        // A file that could not be read at all has no jobs. Running it reports why.
+        let unreadable = plan.jobs.is_empty() && !plan.launchable;
+        if !unreadable && !starts_on_push(&plan, &event) {
+            notes.push(format!("{path}: a push to {branch} does not start it."));
+            continue;
+        }
+        let jobs = windows_jobs(&plan);
+        if !unreadable && jobs.is_empty() {
+            notes.push(format!("{path}: no job can run on Windows by itself."));
+            continue;
+        }
+        let run = execute_workflow_request(
+            &req,
+            &item.repo.name,
+            &item.repo.sha,
+            root().join("workflow-cache"),
+            config
+                .limits
+                .clone()
+                .unwrap_or_else(ResourceLimits::workflow_default),
+            // Nobody is watching these jobs, so they always run in the jail. They get
+            // the internet because most of them download their packages.
+            true,
+            false,
+            Some(jobs),
+            crate::workflow::browser::BrowserProfileConfig::default(),
+            None,
+            crate::isolation::hosts::HostRegistry::default(),
+            Some(&event),
+            step_runner,
+        )?;
+        runs.push((path, run));
+    }
+    if runs.is_empty() {
+        if notes.is_empty() {
+            notes.push("No workflows in this commit.".to_owned());
+        }
         let checked = crate::source::check(fs::File::open(archive).map_err(err)?);
         let (passed, log) = match checked {
             Ok(log) => (true, log),
             Err(log) => (false, log),
         };
-        Ok(Run {
+        return Ok(Run {
             sha: item.repo.sha.clone(),
             stage: Stage::Source,
             passed,
-            log: format!("{reason}\n{log}"),
+            log: format!("{}\n{log}", notes.join("\n")),
             workflow: None,
-        })
-    };
-    let req = SnapshotRequest::Archive {
-        archive_path: archive.to_string_lossy().into_owned(),
-        workflow_path: DEFAULT_WORKFLOW_PATH.to_owned(),
-    };
-    let plan = match crate::workflow::plan_from_snapshot(&req) {
-        Ok(plan) => plan,
-        Err(e) if e.contains("not found in archive") => {
-            return source_only(format!("No {DEFAULT_WORKFLOW_PATH} in this commit."));
-        }
-        Err(e) => return Err(e),
-    };
-    let jobs = windows_jobs(&plan);
-    if plan.launchable && jobs.is_empty() {
-        return source_only(format!(
-            "No job in {DEFAULT_WORKFLOW_PATH} can run on Windows by itself."
-        ));
+        });
     }
-    execute_workflow_request(
-        &req,
-        &item.repo.name,
-        &item.repo.sha,
-        root().join("workflow-cache"),
-        config
-            .limits
-            .clone()
-            .unwrap_or_else(ResourceLimits::workflow_default),
-        // Nobody is watching these jobs, so they always run in the jail. They get
-        // the internet because most of them download their packages.
-        true,
-        false,
-        Some(jobs),
-        crate::workflow::browser::BrowserProfileConfig::default(),
-        None,
-        crate::isolation::hosts::HostRegistry::default(),
-        step_runner,
-    )
+    let mut run = join_runs(runs);
+    if !notes.is_empty() {
+        run.log = format!(
+            "{}\n\nNot run here:\n{}\n",
+            run.log.trim_end(),
+            notes.join("\n")
+        );
+    }
+    Ok(run)
+}
+
+/// Several workflows of one commit as one result. It passes only if all of them did.
+#[cfg(windows)]
+fn join_runs(mut runs: Vec<(String, Run)>) -> Run {
+    if runs.len() == 1 {
+        return runs.remove(0).1;
+    }
+    // Problems first, because long logs are cut at the end.
+    runs.sort_by_key(|(_, run)| run.passed);
+    let mut whole: Option<Run> = None;
+    for (path, mut run) in runs {
+        run.log = format!("== {path} ==\n{}", run.log);
+        let file = path.rsplit('/').next().unwrap_or(&path);
+        for job in run.workflow.iter_mut().flat_map(|w| &mut w.jobs) {
+            job.job_id = format!("{file}: {}", job.job_id);
+        }
+        let Some(all) = &mut whole else {
+            whole = Some(run);
+            continue;
+        };
+        all.passed &= run.passed;
+        all.log = format!("{}\n\n{}", all.log.trim_end(), run.log);
+        match (&mut all.workflow, run.workflow) {
+            (Some(shown), Some(next)) => {
+                shown.workflow_name = None;
+                shown.workflow_path = format!("{}, {}", shown.workflow_path, next.workflow_path);
+                shown.passed &= next.passed;
+                shown.failure_kind = shown.failure_kind.or(next.failure_kind);
+                shown.elapsed_ms += next.elapsed_ms;
+                shown.artifacts.extend(next.artifacts);
+                shown.jobs.extend(next.jobs);
+            }
+            (None, Some(next)) => {
+                all.stage = run.stage;
+                all.workflow = Some(next);
+            }
+            _ => {}
+        }
+        if let Some(shown) = &mut all.workflow {
+            shown.passed &= all.passed;
+        }
+    }
+    whole.expect("at least one workflow ran")
 }
 
 #[cfg(target_os = "linux")]
@@ -277,6 +373,7 @@ fn run_trusted_linux_tarball(
         crate::workflow::browser::BrowserProfileConfig::default(),
         None,
         crate::isolation::hosts::HostRegistry::default(),
+        None,
         step_runner,
     )
 }
@@ -341,6 +438,7 @@ fn execute_item_with_runner(
             snapshot.browser.clone().unwrap_or_default(),
             artifacts_dir,
             host_registry,
+            None,
             step_runner,
         );
     }
@@ -364,7 +462,12 @@ fn execute_item_with_runner(
             128 << 20,
             fs::File::create(&archive).map_err(err)?,
         )?;
-        return run_trusted_windows_archive(&item, &config, &archive, step_runner);
+        let about = github::api(&[&format!("repos/{}", item.repo.name)], 30)?;
+        let about: serde_json::Value = serde_json::from_slice(&about).map_err(|e| e.to_string())?;
+        let branch = about["default_branch"]
+            .as_str()
+            .ok_or("GitHub did not name the default branch")?;
+        return run_trusted_windows_archive(&item, &config, &archive, branch, step_runner);
     }
     let _ = step_runner;
     run_at(&item.repo.name, &item.repo.sha, config.level, script, guest)
@@ -775,6 +878,7 @@ mod tests {
                 Default::default(),
                 None,
                 Default::default(),
+                None,
                 &runner,
             )
             .unwrap();
@@ -845,6 +949,7 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         let _env = EnvGuard::set(state_dir.path());
         let archive = state_dir.path().join("source.tar.gz");
+        let manual = "on: workflow_dispatch\njobs:\n  win:\n    runs-on: windows-latest\n    steps:\n      - run: echo by-hand\n";
         let pack = |workflow: &str| {
             let gz = flate2::write::GzEncoder::new(
                 fs::File::create(&archive).unwrap(),
@@ -852,7 +957,8 @@ mod tests {
             );
             let mut tar = tar::Builder::new(gz);
             for (path, data) in [
-                ("o-r-abc/.github/workflows/ci.yml", workflow),
+                ("o-r-abc/.github/workflows/check.yml", workflow),
+                ("o-r-abc/.github/workflows/by-hand.yml", manual),
                 ("o-r-abc/hello.txt", "from the project"),
                 // A folder with the same name as the one GitHub adds.
                 ("o-r-abc/o-r-abc/deep.txt", "still here"),
@@ -875,17 +981,26 @@ mod tests {
         };
         let runner = crate::isolation::default_step_runner();
         let run = || {
-            run_trusted_windows_archive(&item, &Config::default(), &archive, runner.as_ref())
-                .unwrap()
+            run_trusted_windows_archive(
+                &item,
+                &Config::default(),
+                &archive,
+                "main",
+                runner.as_ref(),
+            )
+            .unwrap()
         };
 
         let secret = state_dir.path().join("secret.txt");
         fs::write(&secret, "owner-secret").unwrap();
         let read_secret = format!("type \"{}\"", secret.display());
-        pack(&"on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n  win:\n    runs-on: windows-latest\n    steps:\n      - uses: actions/checkout@v4\n      - shell: cmd\n        run: |\n          type hello.txt\n          type o-r-abc\\deep.txt\n          SECRET\n          exit /b 0\n  after:\n    needs: lin\n    runs-on: windows-latest\n    steps:\n      - run: echo no\n".replace("SECRET", &read_secret));
+        pack(&"on:\n  push:\n    branches: [main]\n    paths: [src/**]\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n  win:\n    runs-on: windows-latest\n    steps:\n      - uses: actions/checkout@v4\n      - shell: cmd\n        run: |\n          type hello.txt\n          type o-r-abc\\deep.txt\n          SECRET\n          exit /b 0\n  after:\n    needs: lin\n    runs-on: windows-latest\n    steps:\n      - run: echo no\n".replace("SECRET", &read_secret));
         let result = run();
         assert!(result.passed, "{}", result.log);
         assert_eq!(result.stage, Stage::Workflow);
+        assert!(result
+            .log
+            .contains("by-hand.yml: a push to main does not start it"));
         assert!(result.log.contains("from the project"), "{}", result.log);
         assert!(result.log.contains("still here"), "{}", result.log);
         // Nobody watches these runs, so they must be in the jail.
@@ -900,10 +1015,27 @@ mod tests {
             [Skipped, Passed, Skipped]
         );
 
+        // A commit passes only if every workflow does.
+        let named = |file: &str, passed| {
+            let mut run = result.clone();
+            run.passed = passed;
+            run.workflow.as_mut().unwrap().passed = passed;
+            (format!(".github/workflows/{file}"), run)
+        };
+        let both = join_runs(vec![named("a.yml", true), named("b.yml", false)]);
+        let shown = both.workflow.unwrap();
+        assert!(!both.passed && !shown.passed);
+        assert!(shown.jobs.iter().any(|job| job.job_id == "a.yml: win"));
+        assert!(shown.jobs.iter().any(|job| job.job_id == "b.yml: win"));
+
         // Nothing here can run on Windows, so it must not read as a passed workflow.
         pack("on: push\njobs:\n  lin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo no\n");
         let result = run();
         assert_eq!(result.stage, Stage::Source);
-        assert!(result.log.contains("No job in"), "{}", result.log);
+        assert!(
+            result.log.contains("check.yml: no job can run"),
+            "{}",
+            result.log
+        );
     }
 }

@@ -259,6 +259,35 @@ fn load_from_archive(archive_path: &str, workflow_path: &str) -> Result<LoadedWo
     load_workflow_from_tar_gz(file, archive_path, &workflow_path)
 }
 
+/// Every workflow file in a GitHub source archive, in name order.
+#[cfg(windows)]
+pub fn archive_workflow_paths(archive: &Path) -> Result<Vec<String>, String> {
+    let fail = |e: std::io::Error| format!("Failed to read the source archive: {e}");
+    let file = File::open(archive).map_err(fail)?;
+    let mut tar = tar::Archive::new(GzDecoder::new(file).take(MAX_ARCHIVE_EXPANDED_BYTES));
+    let mut found = std::collections::BTreeSet::new();
+    for entry in tar.entries().map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let Some(path) = normalize_tar_entry_path(&entry.path().map_err(fail)?) else {
+            continue;
+        };
+        // GitHub puts the whole project inside one folder.
+        let Some((_, path)) = path.split_once('/') else {
+            continue;
+        };
+        let is_workflow = path.strip_prefix(".github/workflows/").is_some_and(|name| {
+            !name.contains('/') && (name.ends_with(".yml") || name.ends_with(".yaml"))
+        });
+        if is_workflow {
+            found.insert(validate_workflow_path(path)?);
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
 fn normalize_tar_entry_path(path: &Path) -> Option<String> {
     let mut parts = Vec::new();
     for component in path.components() {

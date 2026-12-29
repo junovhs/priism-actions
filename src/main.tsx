@@ -452,7 +452,7 @@ function App() {
                   {busy === "preview" ? "Finding repositories…" :
                     onWindows ? (trust.mode === "safe"
                       ? "Check source files automatically. Run a project's own jobs only when you approve a commit."
-                      : `${trust.mode === "owner" ? `Every eligible repository under ${scope.trim()}, including public and future ones, runs` : "The repositories you select run"} the Windows jobs in .github/workflows/ci.yml on each new commit. Everything else gets built-in checks.`) :
+                      : `${trust.mode === "owner" ? `Every eligible repository under ${scope.trim()}, including public and future ones, runs` : "The repositories you select run"} the Windows jobs in their GitHub workflows on each new commit. Everything else gets built-in checks.`) :
                     trust.mode === "safe" ? "Check source files automatically. Run project scripts only when you approve a revision." :
                     trust.mode === "owner" ? `Allow every eligible repository under ${scope.trim()} to run priism-actions.sh, including public and future repositories. Only choose this if you trust everyone who can update their default branches.` :
                     "Only the repositories you select can run priism-actions.sh automatically. All others get built-in checks."}
@@ -626,7 +626,7 @@ function App() {
                 {approval.platform === "windows"
                   ? "Starts the Windows VM and runs priism-actions.cmd with network access. Only run trusted code. The VM has its own limits."
                   : approval.platform === "workflow"
-                    ? "Runs the Windows jobs in .github/workflows/ci.yml in a jail. They can use the internet, but not your files or other programs on this computer. Only approve a commit you trust."
+                    ? "Runs the Windows jobs in this repository's GitHub workflows in a jail. They can use the internet, but not your files or other programs on this computer. Only approve a commit you trust."
                   : approval.platform === "source"
                     ? "Reads the archive and checks JSON files without running project scripts."
                     : "Runs priism-actions.sh if present. Only approve a commit you trust."}
