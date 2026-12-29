@@ -410,6 +410,7 @@ jobs:
 
 #[test]
 #[cfg(target_os = "linux")]
+#[ignore = "slow nightly E2E (~3m, live pip+npm); run with cargo test --test workflow_run_cli -- --ignored"]
 fn workflow_run_coldworlds_pinned_snapshot() {
     let cw = Path::new(COLDWORLDS_PATH);
     if !cw.exists() {
