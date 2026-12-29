@@ -70,17 +70,26 @@ It also points out patterns worth a look, with links to the runs: automated comm
 
 ## Windows jobs on Windows
 
-On Windows 11, `--workflow-run` runs a workflow's Windows jobs directly on this computer:
+On Windows 11, `--workflow-run` runs a workflow's Windows jobs on this computer, each in a jail:
 
 ```sh
-priism-actions --workflow-run --git PATH REVISION --job JOB --unsandboxed --approve
+priism-actions --workflow-run --git PATH REVISION --job JOB --approve
 ```
 
-**These jobs are not sandboxed.** They run as your Windows account and can reach your files and the network, so `--unsandboxed` is required. Only use it for projects you trust. Each step gets CPU, memory, process and time limits, and anything it leaves running is ended. The job works in a temporary checkout with a temporary profile folder, and your environment variables stay out of it.
+The jail is a Windows app container, started with Microsoft's open-source [MXC](https://github.com/microsoft/mxc) library. It needs no administrator rights or virtual machine. A job gets a temporary checkout and profile folder, and can read Windows, installed programs and the tools it uses. It cannot open your files or reach other programs or devices on your network. While it runs, its folder appears as an extra drive.
+
+- **Downloads:** a job has no internet unless you add `--allow-network`. Nothing it downloads is kept for the next job.
+- **Bash:** `bash` and `sh` steps need Git for Windows 2.98 or newer in the jail.
+- **No jail, no run:** if the jail cannot start, the step does not run, and the job says why.
+- **Not for strangers' code:** the jail shares Windows itself with you, so a serious Windows flaw could let a job out.
+
+**To run without the jail, add `--unsandboxed`.** The job then runs as your Windows account and can reach your files and the network. Only use it for projects you trust.
+
+Either way, each step gets CPU, memory, process and time limits, and anything it leaves running is ended. Your environment variables stay out of it.
 
 Steps use PowerShell 7 unless the workflow names another shell, as on GitHub. `powershell`, `cmd`, `bash` and `sh` also work. Bash comes from Git for Windows. Install the Python, Node and Rust versions the workflow asks for. If one is missing, the job stops before it starts and lists it. Linux and macOS jobs in the same workflow are reported as having no host here.
 
-In the desktop app, choose **Trusted repositories** or **Trusted owner** under Automatic checks. On each new commit, trusted repositories run the Windows jobs in `.github/workflows/ci.yml`. Once a workflow has moved jobs here, only those run. Jobs for other systems, and jobs that wait for them, are shown as skipped. A repository with no Windows job gets the source check. To run one commit of any repository, find it in the list and select **Run jobs**.
+In the desktop app, choose **Trusted repositories** or **Trusted owner** under Automatic checks. On each new commit, trusted repositories run the Windows jobs in `.github/workflows/ci.yml`. **These automatic runs do not use the jail yet.** Once a workflow has moved jobs here, only those run. Jobs for other systems, and jobs that wait for them, are shown as skipped. A repository with no Windows job gets the source check. To run one commit of any repository, find it in the list and select **Run jobs**.
 
 ## Optional Windows VM
 

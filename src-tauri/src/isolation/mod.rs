@@ -19,6 +19,8 @@ mod exec_linux;
 #[cfg(windows)]
 mod exec_windows;
 pub mod hosts;
+#[cfg(windows)]
+pub mod jail_windows;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(target_os = "linux"))]

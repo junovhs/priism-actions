@@ -4,13 +4,16 @@
 //! process limits and ends every process the step started. Steps get a cleared
 //! environment, a temporary workspace and a temporary profile folder.
 //!
-//! This is not a sandbox. Steps run as the signed-in account and can reach its
-//! files and the network, so a run needs `allow_unsandboxed`.
+//! Steps also run in a jail that keeps them away from the owner's files, this
+//! computer's services and, unless the run allows it, the internet. See
+//! `jail_windows`. With `allow_unsandboxed` they run without it, as the
+//! signed-in account.
 
 use super::exec_common::{
     download_artifact, drain, materialize_snapshot, passed, plain_path, runner_error,
     upload_artifact, validate_working_dir, TailBuffer,
 };
+use super::jail_windows::{self, JailSpec, JobDrive};
 use super::{ensure_private_dir, JobCacheLayout};
 use crate::workflow::artifacts::{ArtifactRecord, ArtifactStore};
 use crate::workflow::exec::{
@@ -40,7 +43,8 @@ use windows_sys::Win32::System::Threading::{
     OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
 };
 
-const NEEDS_CONSENT: &str = "Windows jobs run as your Windows account. They can reach your files and the network, unlike Linux jobs, which run in a sandbox. If you trust this project, run it again with --unsandboxed.";
+/// The first Git for Windows whose `sh` and `bash` can start in the jail.
+const JAIL_GIT: (u32, u32) = (2, 98);
 
 /// Host variables a Windows program needs to start and to find installed SDKs.
 /// Everything else, including tokens, stays out of the job.
@@ -103,8 +107,9 @@ impl StepRunner for WindowsStepRunner {
         if job.runner.host_os != HostOs::Windows {
             return Err(format!("Job '{}' does not run on Windows.", job.id));
         }
-        if !options.allow_unsandboxed {
-            return Err(NEEDS_CONSENT.to_owned());
+        let jailed = !options.allow_unsandboxed;
+        if let Some(reason) = jailed.then(jail_windows::unavailable).flatten() {
+            return Err(reason);
         }
         if options.browser.enabled {
             return Err("The browser profile is only available for Linux jobs.".to_owned());
@@ -140,7 +145,11 @@ impl StepRunner for WindowsStepRunner {
         let mut pwsh = None;
         for step in &job.steps {
             if let StepKind::Run(run) = &step.kind {
-                match find_shell(&run.shell) {
+                let found = find_shell(&run.shell).and_then(|path| match run.shell.as_str() {
+                    "bash" | "sh" if jailed => git_works_in_jail().map(|()| path),
+                    _ => Ok(path),
+                });
+                match found {
                     Ok(path) if run.shell == "pwsh" => pwsh = Some(path),
                     Ok(_) => {}
                     Err(err) if missing.contains(&err) => {}
@@ -165,14 +174,46 @@ impl StepRunner for WindowsStepRunner {
             .transpose()?;
 
         let temp_root = plain_path(
-            fs::canonicalize(std::env::temp_dir())
+            fs::canonicalize(jobs_root(jailed)?)
                 .map_err(|e| format!("Failed to open the temporary folder: {e}"))?,
         );
         let job_tmp = tempfile::Builder::new()
             .prefix("priism-job-")
             .tempdir_in(temp_root)
             .map_err(|e| format!("Failed to create the job folder: {e}"))?;
+        ensure_private_dir(&job_tmp.path().join("box"))?;
+        let jail = if jailed {
+            let drive = JobDrive::new(&job_tmp.path().join("box"))
+                .map_err(|e| format!("Failed to give the job a drive letter: {e}"))?;
+            let mut readonly = Vec::new();
+            for tool in &tools {
+                readonly.push(plain_path(tool.root_dir.clone()));
+            }
+            readonly.extend(git_root());
+            // Build tools look up installed Visual Studio versions here.
+            readonly.extend(
+                std::env::var_os("ProgramData")
+                    .map(|dir| PathBuf::from(dir).join(r"Microsoft\VisualStudio"))
+                    .filter(|dir| dir.is_dir()),
+            );
+            readonly.extend(
+                pwsh.as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+            );
+            for folder in &readonly {
+                refuse_private_folder(folder)?;
+            }
+            Some(Jail {
+                drive,
+                readonly,
+                internet: options.allow_network_prep,
+            })
+        } else {
+            None
+        };
         let session = WindowsJobSession {
+            jail,
             cache: JobCacheLayout::for_job(&options.cache_root, scope, &job.id)?,
             limits: effective_limits.clone(),
             tools,
@@ -189,18 +230,27 @@ impl StepRunner for WindowsStepRunner {
         for dir in [
             "work",
             "temp",
-            "scripts",
+            "venv",
             "home/AppData/Roaming",
             "home/AppData/Local",
         ] {
             ensure_private_dir(&session.dir(dir))?;
         }
+        ensure_private_dir(&session.scripts())?;
         materialize_snapshot(req, &session.dir("work"))?;
         Ok(Box::new(session))
     }
 }
 
+struct Jail {
+    drive: JobDrive,
+    readonly: Vec<PathBuf>,
+    internet: bool,
+}
+
 struct WindowsJobSession {
+    // Dropped before the folder it points to.
+    jail: Option<Jail>,
     job_tmp: TempDir,
     cache: JobCacheLayout,
     limits: ResourceLimits,
@@ -266,7 +316,73 @@ impl JobSession for WindowsJobSession {
 impl WindowsJobSession {
     fn dir(&self, name: &str) -> PathBuf {
         name.split('/')
-            .fold(self.job_tmp.path().to_path_buf(), |p, part| p.join(part))
+            .fold(self.job_tmp.path().join("box"), |p, part| p.join(part))
+    }
+
+    /// Outside the job's own folder, so a jailed step cannot change what a
+    /// later one runs or redirect the runner's writes with a link.
+    fn scripts(&self) -> PathBuf {
+        self.job_tmp.path().join("scripts")
+    }
+
+    /// The same folder as the step sees it.
+    fn seen(&self, name: &str) -> PathBuf {
+        match &self.jail {
+            Some(jail) => name
+                .split('/')
+                .fold(jail.drive.root(), |p, part| p.join(part)),
+            None => self.dir(name),
+        }
+    }
+
+    /// Runs `cmd` in the jail if the job has one. `cmd` must use `seen` paths.
+    fn run(&self, cmd: Command, cwd: &Path, raw_args: bool, timeout_secs: u64) -> StepOutcome {
+        let Some(jail) = &self.jail else {
+            let mut cmd = cmd;
+            cmd.current_dir(cwd);
+            return run_in_job(cmd, &self.limits, timeout_secs);
+        };
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let error_file = self.job_tmp.path().join("jail-error");
+        let mut readonly = vec![text(&self.scripts())];
+        readonly.extend(jail.readonly.iter().map(|p| text(p)));
+        // Grant the real folder, never the drive: a grant on a drive's root does
+        // not cover what is inside it, and it overrides the one that does.
+        let readwrite = vec![text(&self.job_tmp.path().join("box"))];
+        let spec = JailSpec {
+            command_line: with_temp(&command_line(&cmd, raw_args), &self.seen("temp")),
+            cwd: text(cwd),
+            env: cmd
+                .get_envs()
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.to_string_lossy().into_owned(),
+                        v?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect(),
+            readonly,
+            readwrite,
+            internet: jail.internet,
+            error_file: error_file.clone(),
+        };
+        let spec_file = self.job_tmp.path().join("jail.json");
+        let helper = std::env::current_exe().and_then(|exe| {
+            fs::write(&spec_file, serde_json::to_vec(&spec)?)?;
+            Ok(exe)
+        });
+        let mut helper = match helper {
+            Ok(exe) => Command::new(exe),
+            Err(e) => return runner_error(format!("Failed to prepare the jail: {e}")),
+        };
+        helper.arg(jail_windows::COMMAND).arg(&spec_file);
+        let outcome = run_limited(helper, &self.limits, timeout_secs, true);
+        match fs::read_to_string(&error_file) {
+            Ok(reason) => runner_error(format!(
+                "The jail could not start, so the step did not run: {reason}"
+            )),
+            Err(_) => outcome,
+        }
     }
 
     fn tool(&self, kind: ToolKind) -> Option<&ResolvedTool> {
@@ -291,8 +407,11 @@ impl WindowsJobSession {
             return Err(runner_error("Python was not found."));
         };
         let mut cmd = Command::new(tool_exe(python));
-        cmd.args(["-m", "venv"]).arg(self.dir("venv"));
+        cmd.args(["-m", "venv"]).arg(self.seen("venv"));
         self.apply_env(&mut cmd);
+        // This happens outside the jail, where Python cannot look up the real
+        // folder behind the job's drive. It is safe there: it runs only this
+        // computer's Python, before any step of the project has run.
         cmd.current_dir(self.dir("temp"));
         let outcome = run_in_job(cmd, &self.limits, timeout_secs);
         if outcome.status != StepStatus::Passed {
@@ -316,7 +435,7 @@ impl WindowsJobSession {
 
         let mut path = Vec::new();
         if self.venv_ready {
-            path.push(self.dir("venv/Scripts"));
+            path.push(self.seen("venv/Scripts"));
         }
         for tool in &self.tools {
             if let Some(bin) = tool_exe(tool).parent() {
@@ -338,32 +457,43 @@ impl WindowsJobSession {
             cmd.env("PATH", joined);
         }
 
-        let home = self.dir("home");
+        let home = self.seen("home");
         let home_text = home.to_string_lossy().into_owned();
         if let Some((drive, rest)) = home_text.split_once(':') {
             cmd.env("HOMEDRIVE", format!("{drive}:"))
                 .env("HOMEPATH", rest);
         }
+        // Downloads are kept per repository and job, away from your own caches.
+        // A jailed job starts with none, so one job cannot leave a bad package
+        // behind for the next.
+        let caches = match &self.jail {
+            Some(_) => ["npm", "pip", "cargo"].map(|name| self.seen("home/cache").join(name)),
+            None => [
+                self.cache.npm_cache.clone(),
+                self.cache.pip_http.clone(),
+                self.cache.root.join("cargo"),
+            ],
+        };
+        let caches = caches.each_ref().map(PathBuf::as_path);
         cmd.env("HOME", &home)
             .env("USERPROFILE", &home)
-            .env("APPDATA", self.dir("home/AppData/Roaming"))
-            .env("LOCALAPPDATA", self.dir("home/AppData/Local"))
-            .env("TEMP", self.dir("temp"))
-            .env("TMP", self.dir("temp"))
-            .env("RUNNER_TEMP", self.dir("temp"))
+            .env("APPDATA", self.seen("home/AppData/Roaming"))
+            .env("LOCALAPPDATA", self.seen("home/AppData/Local"))
+            .env("TEMP", self.seen("temp"))
+            .env("TMP", self.seen("temp"))
+            .env("RUNNER_TEMP", self.seen("temp"))
             .env("RUNNER_OS", "Windows")
-            .env("GITHUB_WORKSPACE", self.dir("work"))
+            .env("GITHUB_WORKSPACE", self.seen("work"))
             .env("GITHUB_ACTIONS", "true")
             .env("CI", "true")
-            // Downloads are kept per repository and job, away from your own caches.
-            .env("npm_config_cache", &self.cache.npm_cache)
+            .env("npm_config_cache", caches[0])
             .env("npm_config_update_notifier", "false")
-            .env("PIP_CACHE_DIR", &self.cache.pip_http)
+            .env("PIP_CACHE_DIR", caches[1])
             .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
             .env("PYTHONNOUSERSITE", "1")
-            .env("CARGO_HOME", self.cache.root.join("cargo"));
+            .env("CARGO_HOME", caches[2]);
         if self.venv_ready {
-            cmd.env("VIRTUAL_ENV", self.dir("venv"));
+            cmd.env("VIRTUAL_ENV", self.seen("venv"));
         }
     }
 
@@ -378,17 +508,18 @@ impl WindowsJobSession {
             Ok(rel) => rel,
             Err(err) => return runner_error(err),
         };
-        let mut cwd = self.dir("work");
+        let (mut on_disk, mut cwd) = (self.dir("work"), self.seen("work"));
         if rel != "." {
+            on_disk.extend(Path::new(&rel).components());
             cwd.extend(Path::new(&rel).components());
         }
-        if !cwd.is_dir() {
+        if !on_disk.is_dir() {
             return runner_error(format!(
                 "Working directory '{}' does not exist in checked-out snapshot.",
                 run.working_directory
             ));
         }
-        let script = self.dir("scripts").join(format!("step-{}", step.index));
+        let script = self.scripts().join(format!("step-{}", step.index));
         let mut cmd = match shell_command(&run.shell, self.pwsh.as_deref(), &run.command, &script) {
             Ok(cmd) => cmd,
             Err(err) => return runner_error(err),
@@ -399,9 +530,82 @@ impl WindowsJobSession {
                 cmd.env(key, value);
             }
         }
-        cmd.current_dir(cwd);
-        run_in_job(cmd, &self.limits, timeout_secs)
+        self.run(cmd, &cwd, run.shell == "cmd", timeout_secs)
     }
+}
+
+/// The command as Windows takes it. `raw` leaves the arguments as written,
+/// which `cmd` needs. Nothing passed here contains a double quote otherwise.
+fn command_line(cmd: &Command, raw: bool) -> String {
+    let mut line = format!("\"{}\"", cmd.get_program().to_string_lossy());
+    for arg in cmd.get_args().map(|a| a.to_string_lossy()) {
+        line.push(' ');
+        if raw || !arg.contains(' ') {
+            line.push_str(&arg);
+        } else {
+            line.push_str(&format!("\"{arg}\""));
+        }
+    }
+    line
+}
+
+/// A jail points TEMP at a folder that does not exist, whatever the settings
+/// say, so it is set again inside. `cmd` passes the step's exit code on.
+fn with_temp(line: &str, temp: &Path) -> String {
+    format!(
+        "\"{}\" /D /S /C \"set \"TEMP={temp}\"& set \"TMP={temp}\"& {line}\"",
+        system32().join("cmd.exe").display(),
+        temp = temp.display()
+    )
+}
+
+/// Tool folders are readable in the jail, so they must not hold the owner's
+/// files. `.cargo` holds registry logins beside its programs.
+fn refuse_private_folder(folder: &Path) -> Result<(), String> {
+    let folder = plain_path(fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf()));
+    let home = dirs::home_dir().unwrap_or_default();
+    let inside_cargo = folder.starts_with(home.join(".cargo"));
+    if home.starts_with(&folder) || inside_cargo {
+        return Err(format!(
+            "A tool this job needs is in '{}', which also holds private files, so the jail cannot use it. Install the tool in its own folder.",
+            folder.display()
+        ));
+    }
+    Ok(())
+}
+
+fn git_works_in_jail() -> Result<(), String> {
+    let git = git_root().ok_or("Git for Windows was not found.")?;
+    let out = Command::new(git.join(r"cmd\git.exe"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to check the Git version: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text.trim().trim_start_matches("git version ");
+    let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0));
+    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= JAIL_GIT {
+        return Ok(());
+    }
+    Err(format!(
+        "This job uses bash, which needs Git for Windows {}.{} or newer to run in the jail. This computer has {version}. Update Git. If you trust this project, you can run it without the jail by adding --unsandboxed.",
+        JAIL_GIT.0, JAIL_GIT.1
+    ))
+}
+
+/// Where job folders are made. Windows refuses to rename files in a jail when
+/// they are under its Temp folder, so jailed jobs use the app's own.
+fn jobs_root(jailed: bool) -> Result<PathBuf, String> {
+    if !jailed {
+        return Ok(std::env::temp_dir());
+    }
+    let root = dirs::data_local_dir()
+        .ok_or("Your local app data folder was not found.")?
+        .join("dev.strangesystems.priism-actions")
+        .join("jobs");
+    ensure_private_dir(&root)?;
+    Ok(root)
 }
 
 fn uses_python(job: &JobPlan) -> bool {
@@ -591,7 +795,7 @@ fn check(ok: i32) -> io::Result<()> {
 }
 
 impl ProcessJob {
-    fn new(limits: &ResourceLimits) -> io::Result<Self> {
+    fn new(limits: &ResourceLimits, jailed: bool) -> io::Result<Self> {
         // SAFETY: plain Win32 calls; every struct is zeroed, correctly sized and
         // outlives the call, and the new handle is owned right away.
         unsafe {
@@ -620,6 +824,11 @@ impl ProcessJob {
                 job.set(JobObjectCpuRateControlInformation, &cpu)?;
             }
 
+            // Windows cannot start a jail inside a job that has these. The jail
+            // sets its own, which are stricter.
+            if jailed {
+                return Ok(job);
+            }
             let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
                 UIRestrictionsClass: JOB_OBJECT_UILIMIT_EXITWINDOWS
                     | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
@@ -711,11 +920,20 @@ fn resume(pid: u32) -> io::Result<()> {
     Err(io::Error::other("The new process has no thread."))
 }
 
-fn run_in_job(mut cmd: Command, limits: &ResourceLimits, timeout_secs: u64) -> StepOutcome {
+fn run_in_job(cmd: Command, limits: &ResourceLimits, timeout_secs: u64) -> StepOutcome {
+    run_limited(cmd, limits, timeout_secs, false)
+}
+
+fn run_limited(
+    mut cmd: Command,
+    limits: &ResourceLimits,
+    timeout_secs: u64,
+    jailed: bool,
+) -> StepOutcome {
     let start = Instant::now();
     let deadline = Duration::from_secs(timeout_secs);
     // If a limit cannot be set, the step does not run.
-    let job = match ProcessJob::new(limits) {
+    let job = match ProcessJob::new(limits, jailed) {
         Ok(job) => job,
         Err(e) => return runner_error(format!("Failed to set resource limits: {e}")),
     };
@@ -807,7 +1025,7 @@ mod tests {
     use crate::workflow::exec::{execute_workflow_plan, WorkflowRunResult};
     use crate::workflow::plan_from_snapshot;
 
-    fn run(yaml: &str, allow_unsandboxed: bool, limits: ResourceLimits) -> WorkflowRunResult {
+    fn run(yaml: &str, limits: ResourceLimits) -> WorkflowRunResult {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join(".github/workflows")).unwrap();
@@ -840,7 +1058,8 @@ mod tests {
         assert!(plan.launchable, "{:?}", plan.diagnostics);
         let options = ExecOptions {
             allow_network_prep: false,
-            allow_unsandboxed,
+            // The jail needs the real program, so tests/windows_jail.rs covers it.
+            allow_unsandboxed: true,
             limits,
             cache_root: tmp.path().join("cache"),
             selected_jobs: None,
@@ -900,7 +1119,7 @@ jobs:
 
     #[test]
     fn runs_every_shell_in_one_workspace_with_a_clean_environment() {
-        let result = run(SHELLS, true, ResourceLimits::workflow_default());
+        let result = run(SHELLS, ResourceLimits::workflow_default());
         let log = outputs(&result);
         let steps = &result.jobs[0].steps;
         for step in &steps[..5] {
@@ -916,16 +1135,6 @@ jobs:
         assert_eq!(steps[5].status, StepStatus::Failed, "{log}");
         assert_eq!(steps[5].failure_kind, Some(FailureKind::Project));
         assert!(!steps[5].output.contains("unreachable"), "{log}");
-    }
-
-    #[test]
-    fn refuses_to_run_without_consent() {
-        let result = run(SHELLS, false, ResourceLimits::workflow_default());
-        assert!(!result.passed);
-        assert_eq!(result.failure_kind, Some(FailureKind::Runner));
-        let text = crate::workflow::exec::format_run_text(&result);
-        assert!(text.contains("--unsandboxed"), "{text}");
-        assert!(!text.contains("from the commit"), "{text}");
     }
 
     fn powershell(script: &str) -> Command {

@@ -3058,6 +3058,10 @@ fn main() {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
+    #[cfg(windows)]
+    if args.first().map(String::as_str) == Some(isolation::jail_windows::COMMAND) {
+        std::process::exit(isolation::jail_windows::run_cli(&args[1..]));
+    }
     if args.first().map(String::as_str) == Some("--workflow-plan") {
         std::process::exit(run_workflow_plan_cli(&args[1..]));
     }
