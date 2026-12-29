@@ -1,5 +1,9 @@
 # Priism Actions
 
+> **Shelved on December 29, 2026.** It works as described below but is not being developed. To stop using hosted minutes, use [GitHub's own free runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) on private repositories.
+>
+> **Known hole on Windows:** a job that is allowed on the internet can also reach your local network when Windows treats that network as public. Do not turn on automatic Windows runs.
+
 **Run your real GitHub Actions jobs on your own computers.** Same workflow files, no hosted minutes, no virtual machine and no Docker.
 
 Point Priism Actions at a commit. It reads the workflow you already have, runs its jobs on hardware you already own and shows you what happened, step by step. On Linux it ran a real project's CI from the original file and matched GitHub's result step for step.
