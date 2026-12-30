@@ -1,12 +1,16 @@
 # Priism Actions
 
-> **Priism Actions is running releases for Priism on Linux.** The [Priism release adapter](adapters/priism/) watches commits, runs publication and browser checks, deploys eligible builds to Cloudflare and verifies the live files. It runs separately from the desktop app.
->
-> **Known hole on Windows:** a job that is allowed on the internet can also reach your local network when Windows treats that network as public. Do not turn on automatic Windows runs.
-
 **Run your real GitHub Actions jobs on your own computers.** Same workflow files, no hosted minutes, no virtual machine and no Docker.
 
 Point Priism Actions at a commit. It reads the workflow you already have, runs its jobs on hardware you already own and shows you what happened, step by step. On Linux it ran a real project's CI from the original file and matched GitHub's result step for step.
+
+## In production
+
+Priism Actions checks and releases [Priism](adapters/priism/), a real app, from an ordinary Linux computer. It watches for new commits, runs the publication and browser checks, deploys to Cloudflare, then confirms the live files are the ones it tested. If a release goes wrong, you can put the last verified version back.
+
+On December 30, 2026, GitHub Actions had an outage that delayed runs. Priism went from push to verified live in about seven minutes anyway.
+
+This release service is built for Priism and runs separately from the desktop app described below.
 
 ## What it does
 
@@ -23,6 +27,8 @@ Point Priism Actions at a commit. It reads the workflow you already have, runs i
 | **Linux** | Runs workflow jobs, each in a [Bubblewrap](https://github.com/containers/bubblewrap) jail |
 | **Windows 11** | Runs workflow jobs, each in a Windows app container, with no administrator rights. The same kind of jail stopped all 16 break-in attempts in our tests while a real desktop app still built inside it. Automatic checks use it too |
 | **macOS** | Checks source files today. Workflow jobs are planned |
+
+**On Windows, leave automatic runs off for now.** A job allowed on the internet can also reach your local network when Windows treats that network as public.
 
 The goal is simple: need a Mac job? Put Priism Actions on a Mac.
 
@@ -43,7 +49,7 @@ priism-actions --workflow-run --git PATH REVISION --job JOB --approve
 
 Add `--allow-network` on Windows if the job downloads packages.
 
-Priism Actions is an early prototype, built in the open. Use it for code you trust, and keep GitHub for pull requests from strangers.
+Priism Actions is young and built in the open. Use it for code you trust, and keep GitHub for pull requests from strangers.
 
 ## More
 
