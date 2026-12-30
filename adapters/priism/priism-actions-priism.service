@@ -1,0 +1,15 @@
+[Unit]
+Description=Priism Actions — check and release Priism
+After=network-online.target priism-actions.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/priism-actions/priism
+ExecStart=/usr/bin/python3 -u pipeline.py
+UMask=0077
+TimeoutStartSec=2h
+TimeoutStopSec=60
+MemoryMax=10G
+TasksMax=2048
+CPUQuota=800%
+KillMode=control-group

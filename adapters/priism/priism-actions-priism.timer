@@ -1,0 +1,11 @@
+[Unit]
+Description=Priism Actions — watch Priism main and pull requests
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=priism-actions-priism.service
+
+[Install]
+WantedBy=timers.target

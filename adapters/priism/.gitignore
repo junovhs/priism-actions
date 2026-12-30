@@ -1,0 +1,7 @@
+/state/
+/logs/
+/source/
+/private/
+/__pycache__/
+/tools/node
+/tools/bin/

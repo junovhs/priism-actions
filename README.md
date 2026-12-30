@@ -1,6 +1,6 @@
 # Priism Actions
 
-> **Shelved on December 29, 2026.** It works as described below but is not being developed. To stop using hosted minutes, use [GitHub's own free runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) on private repositories.
+> **Priism Actions is running releases for Priism on Linux.** The [Priism release adapter](adapters/priism/) watches commits, runs publication and browser checks, deploys eligible builds to Cloudflare and verifies the live files. It runs separately from the desktop app.
 >
 > **Known hole on Windows:** a job that is allowed on the internet can also reach your local network when Windows treats that network as public. Do not turn on automatic Windows runs.
 

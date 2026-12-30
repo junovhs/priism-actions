@@ -2,7 +2,7 @@
 
 Setup, commands and limits in detail. For an overview, see the [README](../README.md).
 
-Priism Actions runs a supported subset of GitHub Actions workflows from a pinned commit. It does not take jobs from GitHub's runner queue, report checks back to pull requests or deploy applications.
+The desktop app runs a supported subset of GitHub Actions workflows from a pinned commit. The [Priism Linux adapter](../adapters/priism/) watches Git directly, reports commit statuses, checks pull requests and deploys eligible main builds to Cloudflare. It uses a separate systemd timer and release controls.
 
 ## Desktop support
 

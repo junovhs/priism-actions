@@ -1,5 +1,7 @@
 # Priism Actions — product direction and handoff
 
+**30 December 2026 update.** The [Linux release adapter for Priism](adapters/priism/) is live. The planning checkpoint below records the earlier project scope. The adapter is specific to Priism.
+
 **27 December 2026 · Planning checkpoint after v0.2 · [Implementation at this checkpoint](https://github.com/junovhs/priism-actions/tree/a976413)**
 
 **The next task is to set up the project tracker and file issues. Stop there.** The owner paused implementation. Do not resume the release rehearsal, change live automation, or deploy anything as part of planning.

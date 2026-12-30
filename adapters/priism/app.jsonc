@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "priism",
+  // Source entrypoint (built-ins only). When deploying with optional external connectors,
+  // run `PRIISM_CONNECTORS_DIR=/path/to/priism-connectors node scripts/build-unified-pwa.mjs`
+  // and deploy the bundled worker: `wrangler deploy --config wrangler.unified.jsonc --main dist/priism-unified-worker.mjs`.
+  "main": "scripts/unified-worker.mjs",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": "dist/priism-unified",
+    "binding": "ASSETS"
+  },
+  "routes": [
+    { "pattern": "priism.strangesystems.dev", "custom_domain": true }
+  ],
+  // Ephemeral WebRTC signaling room Durable Object (zero stored messages or media).
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PAIRS",
+        "class_name": "Pair"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Pair"]
+    }
+  ],
+  // No public *.workers.dev or preview URLs; zero Supabase bindings or secrets.
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true }
+}
